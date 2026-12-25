@@ -103,7 +103,9 @@ class FDRManager(BaseManager):
                 rt_tolerance=config["fdr"]["fragment_competition_rt_tolerance"],
             )
         )
-        self._save_classifier_table = config["fdr"]["save_classifier_table"]
+        self._save_classifier_table = config.get("fdr", {}).get(
+            "save_classifier_table", False
+        )
 
         self._dia_data = dia_data
 

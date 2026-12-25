@@ -140,7 +140,7 @@ class SearchPlanOutput:
         # The MBR library keeps the groups the protein FDR ran on: the MBR step reads its protein q-values from them
         # by name, and infers its own groups from the proteins they list.
         fdr_groups_psm_df = psm_df
-        if self.config["fdr"].get("unique_peptide_groups", False):
+        if self.config.get("fdr", {}).get("unique_peptide_groups", False):
             psm_df = self._regroup_by_unique_peptides(psm_df)
 
         # every output is written as soon as it is built, so a later failure does not
@@ -411,9 +411,7 @@ class SearchPlanOutput:
                 self.config["fdr"]["inference_strategy"],
             )
             psm_df = perform_protein_fdr(
-                psm_df,
-                group_size_df,
-                self.config["fdr"].get("protein_fdr_exclude_prefixes", []),
+                psm_df, group_size_df, *self._protein_fdr_exclusions()
             )
         psm_df = psm_df[psm_df["pg_qval"] <= self.config["fdr"]["fdr"]]
 
@@ -475,6 +473,11 @@ class SearchPlanOutput:
         )
         return psm_df
 
+    def _protein_fdr_exclusions(self) -> tuple:
+        """The extra argument of `perform_protein_fdr` for `fdr.protein_fdr_exclude_prefixes`, empty if none is set."""
+        prefixes = self.config["fdr"].get("protein_fdr_exclude_prefixes", [])
+        return (tuple(prefixes),) if prefixes else ()
+
     def _run_protein_fdr(
         self, psm_df: pd.DataFrame, annotation_count_df: pd.DataFrame | None = None
     ) -> pd.DataFrame:
@@ -510,9 +513,7 @@ class SearchPlanOutput:
             ]
             try:
                 scored = perform_protein_fdr(
-                    confident,
-                    group_size_df,
-                    self.config["fdr"].get("protein_fdr_exclude_prefixes", []),
+                    confident, group_size_df, *self._protein_fdr_exclusions()
                 )
             except TooFewProteinsError:
                 logger.warning(

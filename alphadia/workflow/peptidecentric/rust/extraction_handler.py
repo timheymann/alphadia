@@ -308,13 +308,15 @@ class RustExtractionHandler(ExtractionHandler):
         # measurement, a multiple of the MS2 tolerance of the search. The observed m/z, the mass error and the
         # correlation keep `tolerance_ppm`. A backend without these parameters ignores them.
         ranges = self._quant_ranges
-        search_config = self._config["search"]
+        search_config = self._config.get("search", {})
         quant_params.update(
             {
-                "background_subtraction": search_config["quant_background_subtraction"],
+                "background_subtraction": search_config.get(
+                    "quant_background_subtraction", False
+                ),
                 "intensity_tolerance_ppm": ranges.tolerance_ppm
                 if ranges.tolerance_ppm is not None
-                else search_config["quant_tolerance_factor"]
+                else search_config.get("quant_tolerance_factor", 1.5)
                 * self._optimization_context.ms2_error,
             }
         )
@@ -330,7 +332,7 @@ class RustExtractionHandler(ExtractionHandler):
             rt_factor = (
                 ranges.rt_fwhm_factor
                 if ranges.rt_fwhm_factor is not None
-                else search_config["quant_rt_fwhm_factor"]
+                else search_config.get("quant_rt_fwhm_factor", 0.0)
             )
             if rt_factor > 0:
                 fwhm = self._elution_fwhm_cycles(
