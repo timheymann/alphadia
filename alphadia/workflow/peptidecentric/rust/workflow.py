@@ -112,8 +112,20 @@ class RustPeptideCentricWorkflow(PeptideCentricWorkflow):
     def _calibrate_spectral_library(self) -> None:
         """Keep the library values in the spectral library. Each extraction handler applies the current calibration to its library."""
 
+    def _final_feature_set(self) -> FeatureSet:
+        """The feature set of the final round: with the per-fragment block if `search.per_fragment_features` is set."""
+        if not getattr(self, "_per_fragment_features", False):
+            return FeatureSet.Full
+        if not hasattr(FeatureSet, "FullPerFragment"):
+            self.reporter.log_string(
+                "search.per_fragment_features is set but the backend has no per-fragment feature block",
+                verbosity="warning",
+            )
+            return FeatureSet.Full
+        return FeatureSet.FullPerFragment
+
     def _classifier_feature_columns(self) -> list[str]:
-        return get_feature_names(FeatureSet.Full)
+        return get_feature_names(self._final_feature_set())
 
     def _requantification_candidates(self) -> CandidateCollection | None:
         """The candidates of the PSMs of `extraction`. The transfer library requantification gets exactly these PSMs."""
@@ -218,7 +230,7 @@ class RustPeptideCentricWorkflow(PeptideCentricWorkflow):
         )
 
         precursor_w_features_df = extraction_handler.score_candidates(
-            candidates, FeatureSet.Full
+            candidates, self._final_feature_set()
         )
 
         # The calibration rounds train on `FeatureSet.Calibration`, the main search on `FeatureSet.Full` without

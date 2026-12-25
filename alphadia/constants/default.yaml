@@ -218,6 +218,10 @@ search:
   # dominated by counting noise (8600 ZT Scan 5 ng: +5 % protein groups). Needs a backend with
   # ScoringParameters.smooth_correlations; ignored with a warning otherwise.
   score_smoothing: false
+  # classifier inputs per fragment in the final round: library share, ln intensity, correlation and mass error of
+  # each of the 12 strongest library fragments (FeatureSet.FullPerFragment of the backend; ignored with a warning if
+  # the backend does not have it)
+  per_fragment_features: false
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")

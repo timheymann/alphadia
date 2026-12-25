@@ -102,6 +102,10 @@ class WorkflowBase(ABC):
         self._score_smoothing: bool = (
             config.get("search", {}).get("score_smoothing", False) is True
         )
+        # whether the final round scores the per-fragment classifier inputs as well (search.per_fragment_features)
+        self._per_fragment_features: bool = (
+            config.get("search", {}).get("per_fragment_features", False) is True
+        )
         self._spectral_library: SpecLibFlat | None = None
         self._calibration_manager: CalibrationManager | None = None
         self._optimization_manager: OptimizationManager | None = None

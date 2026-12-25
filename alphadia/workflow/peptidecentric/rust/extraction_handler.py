@@ -51,6 +51,11 @@ ELUTION_FWHM_MIN_PRECURSORS = 50
 BACKGROUND_CYCLES = 16
 
 
+def _is_final(feature_set: FeatureSet) -> bool:
+    """Whether `feature_set` is one of the final round (`Full`, or `FullPerFragment` of backends that have it)."""
+    return feature_set not in (FeatureSet.Calibration, FeatureSet.Ms1Calibration)
+
+
 def quantification_cycles(fwhm_cycles: float, factor: float) -> dict[str, float | int]:
     """Return the cycles of the fragment quantification for an elution peak width.
 
@@ -212,7 +217,7 @@ class RustExtractionHandler(ExtractionHandler):
         pd.DataFrame
             precursors dataframe with results from scoring (= features)
         """
-        if feature_set == FeatureSet.Full:
+        if _is_final(feature_set):
             self._log_missing_ms1()
 
         scoring_params = ScoringParameters()
@@ -235,7 +240,7 @@ class RustExtractionHandler(ExtractionHandler):
                 )
             elif np.isfinite(fwhm_rt) and fwhm_rt > 0:
                 scoring_params.update({"smooth_fwhm_rt": fwhm_rt})
-                if feature_set == FeatureSet.Full:
+                if _is_final(feature_set):
                     self._reporter.log_string(
                         f"fragment correlations on XICs smoothed with a Gaussian of {fwhm_rt:.2f} s FWHM",
                         verbosity="progress",
@@ -243,12 +248,12 @@ class RustExtractionHandler(ExtractionHandler):
         candidate_features = PeakGroupScoring(scoring_params).score(
             self._dia_data, self._spectral_library.speclib, candidates
         )
-        if feature_set == FeatureSet.Full:
+        if _is_final(feature_set):
             # the scoring threads leave free memory in the heap, which the next steps would otherwise add to
             trim_heap()
         features_df = to_features_df(candidate_features, self._spectral_library)
         del candidate_features
-        if feature_set == FeatureSet.Full:
+        if _is_final(feature_set):
             release_memory()
         return features_df
 
