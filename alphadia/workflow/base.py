@@ -11,7 +11,6 @@ from alphadia.constants.keys import ConfigKeys, SearchTolerance
 from alphadia.constants.settings import FIGURES_FOLDER_NAME
 from alphadia.raw_data import DiaData
 from alphadia.raw_data.ztscan import SciexZTScan
-from alphadia.raw_data.ztscan_ms1 import Ms1Survey
 from alphadia.reporting import reporting
 from alphadia.workflow.config import Config
 from alphadia.workflow.managers.calibration_manager import CalibrationManager
@@ -98,8 +97,9 @@ class WorkflowBase(ABC):
         # retention time range of the fragment quantification in elution peak widths, where the raw data type sets
         # it (ZT Scan, ztscan.quant_rt_fwhm_factor). None = search.quant_rt_fwhm_factor.
         self._quant_rt_fwhm_factor: float | None = None
-        # MS1 survey spectra of a ZT Scan run, read beside the search for classifier inputs (ztscan.ms1_features)
-        self._ms1_survey: Ms1Survey | None = None
+        # whether the fragment correlations of the scoring are taken on XICs smoothed with the elution peak width
+        # (search.score_smoothing; "auto" = for raw data sampled much faster than a peak elutes, i.e. ZT Scan)
+        self._score_smoothing: bool = config["search"]["score_smoothing"] is True
         self._spectral_library: SpecLibFlat | None = None
         self._calibration_manager: CalibrationManager | None = None
         self._optimization_manager: OptimizationManager | None = None
@@ -144,12 +144,12 @@ class WorkflowBase(ABC):
         if isinstance(self._dia_data, SciexZTScan):
             self._apply_ztscan_measurements(self._dia_data)
             if self.config["ztscan"]["ms1_features"]:
-                self._ms1_survey = Ms1Survey.from_desummed_hdf(dia_data_path)
-                if self._ms1_survey is None:
-                    self.reporter.log_string(
-                        "ZT Scan: the file holds no MS1 survey spectra - no MS1 classifier inputs",
-                        verbosity="warning",
-                    )
+                # The option read the survey spectra beside the search (alphadia/raw_data/ztscan_ms1.py). The backend
+                # now has MS1 features of its own; the option is not wired to it.
+                self.reporter.log_string(
+                    "ZT Scan: ztscan.ms1_features is not available with this backend and is ignored",
+                    verbosity="warning",
+                )
 
         self._dia_data = self._convert_dia_data(self._dia_data)
 
@@ -157,7 +157,7 @@ class WorkflowBase(ABC):
 
         self.reporter.log_event("loading_data", {"progress": 1})
 
-        self._spectral_library: SpecLibFlat = spectral_library.copy()
+        self._set_spectral_library(spectral_library)
 
         self._calibration_manager = CalibrationManager(
             has_ms1=self._dia_data.has_ms1,
@@ -249,6 +249,12 @@ class WorkflowBase(ABC):
             dia_data.plot_q1_calibration(
                 os.path.join(self._figure_path, "q1_calibration.pdf")
             )
+    def _set_spectral_library(self, spectral_library: SpecLibFlat) -> None:
+        """Store a copy of `spectral_library` as the library of this workflow.
+
+        The workflow changes its library. The copy keeps the library of the search step unchanged.
+        """
+        self._spectral_library = spectral_library.copy()
 
     @abstractmethod
     def _convert_dia_data(self, dia_data: DiaData) -> DiaData | DiaDataRust:

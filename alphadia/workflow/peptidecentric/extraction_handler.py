@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 
 import pandas as pd
 from alphabase.spectral_library.flat import SpecLibFlat
-from alphadia_search_rs import OptimizationContext
+from alphadia_search_rs import CandidateCollection, OptimizationContext
 
 from alphadia.raw_data import DiaData
 from alphadia.reporting.reporting import Pipeline
@@ -54,67 +54,6 @@ class ExtractionHandler(ABC):
         self._dia_data = dia_data
         self._spectral_library: SpecLibFlat = spectral_library
 
-    def select_candidates(self, apply_cutoff: bool = False) -> pd.DataFrame:
-        """Select candidates from the DIA data based on the spectral library and apply cutoff if requested.
-
-        Parameters
-        ----------
-        apply_cutoff : bool
-            Whether to apply score cutoff filtering
-
-        Returns
-        -------
-        pd.DataFrame
-            Candidates dataframe
-        """
-        self._reporter.log_string(
-            f"Extracting batch of {len(self._spectral_library.precursor_df)} precursors",
-            verbosity="progress",
-        )
-        candidates_df = self._select_candidates()
-
-        # plt.hist(candidates_df["score"], bins=100)
-
-        if apply_cutoff:
-            candidates_df = self._apply_score_cutoff(candidates_df)
-
-        return candidates_df
-
-    @abstractmethod
-    def _select_candidates(self) -> pd.DataFrame:
-        """Select candidates from the DIA data based on the spectral library.
-
-        Returns
-        -------
-        pd.DataFrame
-            DataFrame with selected candidates
-        """
-
-    def _apply_score_cutoff(self, candidates_df: pd.DataFrame) -> pd.DataFrame:
-        """Apply the score cutoff of the optimization context to the candidates dataframe.
-
-        Parameters
-        ----------
-        candidates_df : pd.DataFrame
-            DataFrame containing candidate matches
-
-        Returns
-        -------
-        pd.DataFrame
-            Filtered DataFrame with only candidates above score cutoff
-        """
-        # This is filter 1
-        num_before = len(candidates_df)
-        candidates_df = candidates_df[
-            candidates_df["score"] > self._optimization_context.score_cutoff
-        ]
-        num_after = len(candidates_df)
-        num_removed = num_before - num_after
-        self._reporter.log_string(
-            f"Removed {num_removed} precursors with score below cutoff {self._optimization_context.score_cutoff}",
-        )
-        return candidates_df
-
     def _log_parameters(self) -> None:
         """Log current extraction parameters."""
         for log_line in [
@@ -133,7 +72,7 @@ class ExtractionHandler(ABC):
     @abstractmethod
     def quantify_candidates(
         self,
-        candidates_filtered: pd.DataFrame,
+        candidates_filtered: pd.DataFrame | CandidateCollection,
         precursor_fdr_df: pd.DataFrame | None,
         top_k_fragments: int | None = None,
     ) -> tuple[pd.DataFrame | None, pd.DataFrame]:
@@ -141,8 +80,8 @@ class ExtractionHandler(ABC):
 
         Parameters
         ----------
-        candidates_filtered : pd.DataFrame
-            DataFrame with filtered candidates
+        candidates_filtered : pd.DataFrame | CandidateCollection
+            The filtered candidates: a DataFrame for the Python backend, a CandidateCollection for the Rust backend
         precursor_fdr_df : pd.DataFrame | None
             DataFrame with post-FDR precursor results. If given, FDR-related columns will be merged into the precursor results.
         top_k_fragments : int, optional

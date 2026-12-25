@@ -1,5 +1,7 @@
 import logging
 import os
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -14,7 +16,6 @@ from alphadia.constants.keys import (
     NormalizationMethods,
     SearchPlanFiles,
 )
-from alphadia.constants.settings import FIGURES_FOLDER_NAME
 from alphadia.exceptions import (
     NoPSMFilesFoundError,
     NoPSMFoundError,
@@ -28,6 +29,7 @@ from alphadia.outputtransform.df_builders import (
     transfer_library_stat_df,
 )
 from alphadia.outputtransform.grouping import (
+    count_library_peptides_per_group,
     parsimony_groups,
     perform_unique_peptide_grouping,
 )
@@ -39,7 +41,10 @@ from alphadia.outputtransform.protein_fdr import (
     apply_library_pg_qval,
     perform_protein_fdr,
 )
-from alphadia.outputtransform.quantification import QuantOutputBuilder
+from alphadia.outputtransform.quantification import (
+    QuantOutputBuilder,
+    get_requested_quant_level_names,
+)
 from alphadia.outputtransform.utils import (
     apply_output_column_names,
     apply_protein_inference,
@@ -49,8 +54,10 @@ from alphadia.outputtransform.utils import (
     prepare_psm_dataframe,
     write_table,
 )
-from alphadia.transferlearning.train import FinetuneManager
 from alphadia.workflow.config import Config
+
+if TYPE_CHECKING:
+    from alphadia.transferlearning.train import FinetuneManager
 
 logger = logging.getLogger()
 
@@ -87,19 +94,12 @@ class SearchPlanOutput:
         self.config = config
         self.output_folder = output_folder
 
-        self._figure_path = (
-            os.path.join(self.output_folder, FIGURES_FOLDER_NAME)
-            if self.config[ConfigKeys.GENERAL][ConfigKeys.GENERAL.SAVE_FIGURES]
-            else None
-        )
-        if self._figure_path and not os.path.exists(self._figure_path):
-            os.makedirs(self._figure_path)
-
     def build(
         self,
         folder_list: list[str],
-        base_spec_lib: base.SpecLibBase | None,
+        base_spec_lib: base.SpecLibBase | Callable[[], base.SpecLibBase] | None,
         library_precursor_df: pd.DataFrame | None = None,
+        annotation_count_df: pd.DataFrame | None = None,
     ):
         """Build output from a list of search outputs.
 
@@ -117,18 +117,25 @@ class SearchPlanOutput:
         folder_list: List[str]
             List of folders containing the search outputs
 
-        base_spec_lib: base.SpecLibBase, optional
-            Base spectral library
+        base_spec_lib: base.SpecLibBase | Callable[[], base.SpecLibBase], optional
+            Base spectral library, or a function that loads it. A loaded library is released after the MBR library is
+            built, so that it is not in memory during the label-free quantification.
 
         library_precursor_df: pd.DataFrame, optional
             Precursor table of the searched library. If it has the column `pg_qval` (an MBR library), the protein
             groups take their q-values from it instead of from a protein FDR.
 
+        annotation_count_df: pd.DataFrame, optional
+            Library peptides of each protein annotation of the targets and of the decoys, from
+            `count_library_peptides_per_annotation`. The protein FDR needs it.
+
         """
         logger.progress("Processing search outputs")
         # the decoys stay in until the precursor table is written: the MBR library takes the first search's accepted
         # decoys whether the outputs keep decoys or not
-        psm_df = self._build_precursor_table(folder_list, library_precursor_df)
+        psm_df = self._build_precursor_table(
+            folder_list, library_precursor_df, annotation_count_df
+        )
 
         # The MBR library keeps the groups the protein FDR ran on: the MBR step reads its protein q-values from them
         # by name, and infers its own groups from the proteins they list.
@@ -150,9 +157,14 @@ class SearchPlanOutput:
                 raise ValueError(
                     "Passing base spectral library is required for MBR library building."
                 )
+            if callable(base_spec_lib):
+                base_spec_lib = base_spec_lib()
             mbr_spec_lib = self._build_mbr_library(base_spec_lib, fdr_groups_psm_df)
             if mbr_spec_lib is not None:
                 self._write_library(mbr_spec_lib, SearchPlanFiles.MBR_LIBRARY_FILE_NAME)
+            del mbr_spec_lib
+        base_spec_lib = None
+        utils.release_memory()
 
         if self.config["transfer_library"]["enabled"]:
             self._write_library(
@@ -170,10 +182,9 @@ class SearchPlanOutput:
         # LFQ is the most memory-intensive step and runs last, so an OOM kill here
         # does not discard the MBR library and transfer model already on disk
         # Assumption: no step upfront mutates psm_df in place
-        if (
-            self.config["search_output"]["normalization_method"].lower()
-            != NormalizationMethods.NONE
-        ):
+        lfq_method = self.config["search_output"]["normalization_method"].lower()
+        quant_level_names = get_requested_quant_level_names(self.config)
+        if lfq_method != NormalizationMethods.NONE and quant_level_names:
             lfq_results, psm_df_with_quant = QuantOutputBuilder(
                 psm_df, self.config
             ).build(folder_list)
@@ -210,12 +221,12 @@ class SearchPlanOutput:
         logger.info(f"Writing spectral library to {library_path}")
         spec_lib.save_hdf(library_path)
 
-    def _write_model(self, tune_mgr: FinetuneManager) -> None:
+    def _write_model(self, tune_mgr: "FinetuneManager") -> None:
         tune_mgr.save_models(
             os.path.join(self.output_folder, SearchPlanFiles.TRANSFER_MODEL_FOLDER_NAME)
         )
 
-    def _build_transfer_model(self) -> tuple[FinetuneManager, pd.DataFrame]:
+    def _build_transfer_model(self) -> tuple["FinetuneManager", pd.DataFrame]:
         """Finetune PeptDeep models using the transfer library on disk.
 
         Returns
@@ -223,6 +234,9 @@ class SearchPlanOutput:
         tuple[FinetuneManager, pd.DataFrame]
             The manager holding the finetuned models and the combined finetuning statistics
         """
+        # imported here so that searches without transfer learning do not import peptdeep
+        from alphadia.transferlearning.train import FinetuneManager
+
         logger.progress("Train PeptDeep Models")
 
         transfer_lib_path = os.path.join(
@@ -324,6 +338,7 @@ class SearchPlanOutput:
         self,
         folder_list: list[str],
         library_precursor_df: pd.DataFrame | None = None,
+        annotation_count_df: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
         """Build precursor table from a list of search outputs
 
@@ -336,6 +351,10 @@ class SearchPlanOutput:
         library_precursor_df: pd.DataFrame, optional
             Precursor table of the searched library. If it has the column `pg_qval` (an MBR library), the protein
             groups take their q-values from it instead of from a protein FDR.
+
+        annotation_count_df: pd.DataFrame, optional
+            Library peptides of each protein annotation of the targets and of the decoys, from
+            `count_library_peptides_per_annotation`. The protein FDR needs it.
 
         Returns
         -------
@@ -379,12 +398,21 @@ class SearchPlanOutput:
                 ),
             )
             psm_df = self._flag_first_pass(psm_df)
-            psm_df = self._run_protein_fdr(psm_df)
+            psm_df = self._run_protein_fdr(psm_df, annotation_count_df)
         else:
             logger.info("Performing protein FDR")
+            if annotation_count_df is None:
+                raise ValueError(
+                    "The protein FDR needs the peptide counts of the searched library."
+                )
+            group_size_df = count_library_peptides_per_group(
+                psm_df,
+                annotation_count_df,
+                self.config["fdr"]["inference_strategy"],
+            )
             psm_df = perform_protein_fdr(
                 psm_df,
-                self._figure_path,
+                group_size_df,
                 self.config["fdr"].get("protein_fdr_exclude_prefixes", []),
             )
         psm_df = psm_df[psm_df["pg_qval"] <= self.config["fdr"]["fdr"]]
@@ -447,7 +475,9 @@ class SearchPlanOutput:
         )
         return psm_df
 
-    def _run_protein_fdr(self, psm_df: pd.DataFrame) -> pd.DataFrame:
+    def _run_protein_fdr(
+        self, psm_df: pd.DataFrame, annotation_count_df: pd.DataFrame | None = None
+    ) -> pd.DataFrame:
         """Give every protein group a q-value from the precursors of each run alone, and filter on it if configured.
 
         The protein q-value of the MBR step is that of the whole experiment: it says the group is real somewhere. A
@@ -458,17 +488,30 @@ class SearchPlanOutput:
         run are removed from that run (same test with a cross-fitted classifier: 0.7-1.5% foreign groups left at 94-97%
         of the sample's own; replicates lose 4-7% of their protein groups, single cells searched with larger runs 20%).
         A run too small for its own protein FDR keeps all its groups.
+
+        The groups are scored as in the protein FDR of a search (`perform_protein_fdr`), with the library peptides of
+        each group from `annotation_count_df`; without it every group is scored with the same coverage.
         """
         # the table is a concatenation of the runs, so its index repeats
         psm_df = psm_df.reset_index(drop=True)
         psm_df["pg_qval_run"] = np.nan
         fdr = self.config["fdr"]["fdr"]
+        if annotation_count_df is not None:
+            group_size_df = count_library_peptides_per_group(
+                psm_df, annotation_count_df, self.config["fdr"]["inference_strategy"]
+            )
+        else:
+            group_size_df = pd.DataFrame(
+                {"pg": pd.Series(dtype=str), "decoy": [], "library_peptides": []}
+            ).astype({"decoy": psm_df["decoy"].dtype})
         for run, run_df in psm_df.groupby("run"):
-            confident = run_df.loc[run_df["qval"] <= fdr, ["pg", "decoy", "proba", "qval"]]
+            confident = run_df.loc[
+                run_df["qval"] <= fdr, ["pg", "decoy", "proba", "qval", "sequence"]
+            ]
             try:
                 scored = perform_protein_fdr(
                     confident,
-                    None,
+                    group_size_df,
                     self.config["fdr"].get("protein_fdr_exclude_prefixes", []),
                 )
             except TooFewProteinsError:

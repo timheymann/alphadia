@@ -1,9 +1,10 @@
 """Search tolerances from the calibrated residuals of true matches, weighted by the classifier."""
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy import optimize, stats
+from scipy import optimize, special, stats
 from sklearn.linear_model import LogisticRegression
 
 from alphadia.constants.settings import CalibrationLoop
@@ -57,6 +58,28 @@ def posterior_error_probability(score: np.ndarray, is_decoy: np.ndarray) -> np.n
         return np.ones(len(is_decoy))
     p_decoy = model.predict_proba(logit)[:, 1]
     return np.clip(p_decoy / np.maximum(1 - p_decoy, 1e-12), 0, 1)
+
+
+def _minimize_negative_log_likelihood(
+    negative_log_likelihood: Callable[[np.ndarray], float], start: Sequence[float]
+) -> optimize.OptimizeResult:
+    """Minimise a likelihood of the true matches with Nelder-Mead, see `MAX_FIT_EVALUATIONS`.
+
+    A fit that did not converge starts once more from where it ended: the new simplex often leaves the flat region
+    that held the first one.
+    """
+    options = {
+        "maxiter": CalibrationLoop.MAX_FIT_EVALUATIONS,
+        "maxfev": CalibrationLoop.MAX_FIT_EVALUATIONS,
+    }
+    fit = optimize.minimize(
+        negative_log_likelihood, start, method="Nelder-Mead", options=options
+    )
+    if not fit.success:
+        fit = optimize.minimize(
+            negative_log_likelihood, fit.x, method="Nelder-Mead", options=options
+        )
+    return fit
 
 
 @dataclass(frozen=True)
@@ -144,15 +167,13 @@ class TrueMatchDistribution:
                 INITIAL_DEGREES_OF_FREEDOM,
             ]
         )
-        fit = optimize.minimize(negative_log_likelihood, start, method="Nelder-Mead")
-        fit_wrong = optimize.minimize(
+        fit = _minimize_negative_log_likelihood(negative_log_likelihood, start)
+        fit_wrong = _minimize_negative_log_likelihood(
             negative_log_likelihood,
             np.r_[
                 start,
                 np.log(INITIAL_WRONG_PEAK_SHARE / (1 - INITIAL_WRONG_PEAK_SHARE)),
             ],
-            method="Nelder-Mead",
-            options={"maxiter": 2000, "maxfev": 4000},
         )
         use_wrong = (
             fit_wrong.success
@@ -176,6 +197,64 @@ class TrueMatchDistribution:
             window=float(window),
             interval_scale=float(interval_scale),
             interval_df=float(interval_df),
+        )
+
+    @classmethod
+    def fit_with_background(
+        cls, residuals: np.ndarray, window: float
+    ) -> "tuple[TrueMatchDistribution, float] | None":
+        """Fit normal true matches and the share of false matches to the residuals of the identifications of a search.
+
+        Each residual is a false match with the same probability, the background share, and then spreads uniformly over
+        the window, as in `fit`. Otherwise it follows a normal distribution centred on zero. The scale and the
+        background share are fitted by maximum likelihood. This is for a dimension whose false matches the classifier
+        does not see: the MS1 peak closest to an identified precursor in the MS1 tolerance can be another precursor's.
+        The true matches are normal, since a heavy tail could not be told apart from the background.
+
+        Parameters
+        ----------
+        residuals : np.ndarray
+            Calibrated residuals of the identifications.
+        window : float
+            Tolerance that the residuals were searched with.
+
+        Returns
+        -------
+        tuple[TrueMatchDistribution, float] | None
+            The fitted distribution, with infinite degrees of freedom, and the background share, or None when there are
+            too few residuals in the window or the fit does not converge.
+
+        """
+        residuals = np.abs(np.asarray(residuals, dtype=np.float64))
+        residuals = residuals[residuals < window]
+        if len(residuals) < CalibrationLoop.MIN_EXPECTED_TRUE_MATCHES:
+            return None
+
+        def negative_log_likelihood(params: np.ndarray) -> float:
+            distribution = stats.norm(scale=np.exp(params[0]))
+            true_density = (
+                2 * distribution.pdf(residuals) / (2 * distribution.cdf(window) - 1)
+            )
+            background_share = special.expit(params[1])
+            return -np.sum(
+                np.log(
+                    (1 - background_share) * true_density
+                    + background_share / window
+                    + LIKELIHOOD_EPSILON
+                )
+            )
+
+        start_scale = max(
+            float(np.median(residuals)), window * MIN_INITIAL_SCALE_SHARE_OF_WINDOW
+        )
+        fit = _minimize_negative_log_likelihood(
+            negative_log_likelihood, [np.log(start_scale), 0.0]
+        )
+        if not fit.success:
+            return None
+        return (
+            cls(scale=float(np.exp(fit.x[0])), df=np.inf, window=float(window)),
+            float(special.expit(fit.x[1])),
         )
 
     def interval(self, quantile: float) -> float | None:

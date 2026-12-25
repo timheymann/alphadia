@@ -212,6 +212,12 @@ search:
   # whose fragment peak width is not measured (ZT Scan files take `ztscan.quant_tolerance_fwhm_factor`). The backend's
   # own default (7 ppm) is narrower than a TOF peak, which makes the collected share of a peak depend on its intensity.
   quant_tolerance_factor: 1.5
+  # smooth the fragment traces along retention time before the correlation inputs of the classifier are computed
+  # (Gaussian whose FWHM is the elution peak width of the file from the calibration). The traces of the
+  # quantification are never smoothed. Weak signal: at a few ions per cycle the correlation of raw traces is
+  # dominated by counting noise (8600 ZT Scan 5 ng: +5 % protein groups). Needs a backend with
+  # ScoringParameters.smooth_correlations; ignored with a warning otherwise.
+  score_smoothing: false
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")
@@ -229,8 +235,11 @@ search:
   # the minimum intensity of a fragment to be used in the search
   min_fragment_intensity: 0.01
 
-  # use a more aggressive peak group score: benefits on max memory and runtime, but a small precursor penalty
+  # keep fewer candidates in the main search: benefits on max memory and runtime, but a small precursor penalty
   optimized_peak_group_score: False
+
+  # quantify the M+1 isotope peak of each fragment as a separate fragment in the main search (rust backend)
+  quant_fragment_isotopes: True
 
   # === python backend only ===
   # exclude fragments shared between multiple channels
@@ -466,21 +475,6 @@ fdr:
   # a number = the library targets themselves at a retention time shifted by that many elution peak FWHM of the first
   # pass, the null for a library entry that is absent from the searched run. Under evaluation.
   mbr_decoy_rt_shift_fwhm: 0
-  # number of folds of elution groups for cross-fitting the target-decoy classifier, 0 = off. With k folds every candidate
-  # is scored by a classifier that was not trained on it (alphaDIA otherwise trains on 80 % of the candidates and scores
-  # all of them). Lowers the entrapment estimate further at about 4 % fewer precursors; not needed to hold 1 % once
-  # the decoys are predicted like targets.
-  classifier_cross_fit_folds: 0
-  # number of target-decoy classifiers whose decoy probabilities are averaged, 1 = one classifier (alphaDIA's behaviour).
-  # The classifiers differ only in their random start weights and train-validation split. On the candidates of a
-  # 0.25 ng run (cross-fitted, outside a search) the mean of 5 gave 30 % more targets at 1 % than one classifier at
-  # no more entrapment hits; the training time of the classifier scales with the number.
-  classifier_ensemble_size: 1
-  # how many of the classifiers of a cross-fit or an ensemble are fitted at the same time, each in its own process with
-  # two threads (one fit does not scale above two). 0 = general.thread_count / 2, 1 = one after the other. Never more
-  # than there are classifiers or than the free memory allows. Every classifier has its own seed, so the result does not
-  # depend on this number. Has no effect with one classifier and no cross-fitting.
-  classifier_fit_workers: 0
   # diagnostics: write every candidate of the final scoring with its classifier inputs, label and decoy probability to
   # classifier_table.parquet in the quant folder of the raw file (needs general.save_figures)
   save_classifier_table: false
@@ -491,11 +485,13 @@ fdr:
   channel_wise_fdr: false
   # optimizes the batch size and learning rate of the neural network
   enable_nn_hyperparameter_tuning: true
-  # feature transform before the neural network, either "none" or "quantile".
-  # "quantile" keeps extreme values inside the range the network was trained on.
-  feature_transform: quantile
 
 search_output:
+  # Whether to combine the per-run results of all raw files into the search output.
+  # If false, the search writes only the quant directory, e.g. to combine it later with `general.reuse_quant`.
+  # Multistep search requires true.
+  enabled: True
+
   # Output file format for search results. Can be either "tsv" or "parquet"
   file_format: "parquet"
 
@@ -503,6 +499,8 @@ search_output:
   precursor_level_lfq: True
   # Whether to perform label-free quantification at the peptide level
   peptide_level_lfq: True
+  # Whether to perform label-free quantification at the protein group level
+  protein_level_lfq: True
 
   # === advanced settings ===
   # A precursor is quantified from its `min_k_fragments` fragments with the best XIC correlation (mean over the runs),
@@ -532,9 +530,8 @@ search_output:
   pg_precursor_completeness: 0
 
   # Correct intensity drifts along the gradient that differ between runs (e.g. a spray that weakens late in one run),
-  # so that they do not show up as fold changes.
-  # - varmodel_directlfq: corrected along the retention time and the peptide mass
-  # - directlfq, quantselect: corrected along the retention time only
+  # so that they do not show up as fold changes. The drift is corrected on the precursor intensities along the retention time
+  # and the peptide mass. Only applies when normalization_method is "varmodel_directlfq".
   # The overall intensity of a run stays unchanged; that is the job of the LFQ normalization.
   # Runs that share too few peptides with the others are skipped, with a warning.
   intensity_drift_correction: True

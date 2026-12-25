@@ -1,12 +1,17 @@
 import os
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 from alphabase.spectral_library.flat import SpecLibFlat
 
 from alphadia.constants.keys import CalibCols, FeatureTransform
-from alphadia.fdr.classifiers import BinaryClassifierLegacyNewBatching
+from alphadia.fdr.classifiers import (
+    BATCH_SIZE_WITHOUT_HYPERPARAMETER_TUNING,
+    BinaryClassifierLegacyNewBatching,
+    Classifier,
+)
 from alphadia.workflow import base
 from alphadia.workflow.config import Config
 from alphadia.workflow.managers.calibration_manager import CalibrationGroups
@@ -23,22 +28,24 @@ from alphadia.workflow.peptidecentric.utils import (
     use_timing_manager,
 )
 
+if TYPE_CHECKING:
+    from alphadia_search_rs import CandidateCollection
+    from alphadia_search_rs import DIAData as DiaDataRust
+
 
 def _get_classifier_base(
     enable_nn_hyperparameter_tuning: bool = False,
-    feature_transform: str = FeatureTransform.NONE,
     random_state: int | None = None,
 ) -> BinaryClassifierLegacyNewBatching:
     """Creates and returns a classifier base instance.
+
+    The classifier applies the quantile feature transform, which keeps extreme values inside the range the network was trained on.
 
     Parameters
     ----------
     enable_nn_hyperparameter_tuning: bool, optional
         If True, uses hyperparameter tuning for the neural network.
         If False (default), uses default hyperparameters for the neural network.
-
-    feature_transform: str, optional
-        Transform applied to the features before they enter the network, either "none" (default) or "quantile".
 
     random_state : int | None, optional
         Random state for reproducibility. Default is None.
@@ -50,11 +57,11 @@ def _get_classifier_base(
     """
     return BinaryClassifierLegacyNewBatching(
         test_size=0.001,
-        batch_size=5000,
+        batch_size=BATCH_SIZE_WITHOUT_HYPERPARAMETER_TUNING,
         learning_rate=0.001,
         epochs=10,
         experimental_hyperparameter_tuning=enable_nn_hyperparameter_tuning,
-        feature_transform=feature_transform,
+        feature_transform=FeatureTransform.QUANTILE,
         random_state=random_state,
     )
 
@@ -113,23 +120,20 @@ class PeptideCentricWorkflow(base.WorkflowBase, ABC):
             f"Initializing {type(self).__name__} {self.instance_name}",
             verbosity="progress",
         )
-        config_fdr = self.config["fdr"]
         self._fdr_manager = FDRManager(
             feature_columns=self._classifier_feature_columns(),
-            classifier_base=_get_classifier_base(
-                enable_nn_hyperparameter_tuning=config_fdr[
-                    "enable_nn_hyperparameter_tuning"
-                ],
-                feature_transform=config_fdr["feature_transform"],
-                random_state=self._random_state_fdr_classifier,
-            ),
-            dia_cycle=self.dia_data.cycle,
+            classifier_base=self._create_classifier_base(),
+            dia_data=self._fragment_competition_dia_data(),
             config=self.config,
             fragment_competition_q1_distance=self._fragment_competition_q1_distance,
             figure_path=self._figure_path,
             random_state=self._random_state_fdr_manager,
         )
 
+        self._init_spectral_library()
+
+    def _init_spectral_library(self) -> None:
+        """Prepare the spectral library for the search of this raw file, see `init_spectral_library`."""
         init_spectral_library(
             self.dia_data.cycle,
             self.dia_data.rt_values,
@@ -151,10 +155,38 @@ class PeptideCentricWorkflow(base.WorkflowBase, ABC):
         """Feature columns the FDR classifier is trained on."""
 
     @abstractmethod
+    def _create_classifier_base(self) -> Classifier:
+        """Create the FDR classifier of this backend. Each set of feature columns trains a copy of it."""
+
+    def _requantification_candidates(self) -> "CandidateCollection | None":
+        """The candidates of the PSMs of `extraction` for the transfer library requantification. None quantifies the PSMs themselves."""
+        return None
+
+    def _fragment_competition_dia_data(self) -> "DiaDataRust | None":
+        """DIA data for fragment competition in the FDR. None, because only the Rust backend competes for fragments."""
+        return None
+
+    @abstractmethod
     def _create_extraction_handler(
         self, spectral_library: SpecLibFlat
     ) -> ExtractionHandler:
         """Create an extraction handler of this backend for the given spectral library and the current calibration state."""
+
+    def _create_requantification_extraction_handler(
+        self, spectral_library: SpecLibFlat
+    ) -> ExtractionHandler:
+        """Create an extraction handler for a library that is not a part of the searched library.
+
+        An example is the library of the transfer library candidates. The handler searches the library with the
+        calibrated columns of the current calibration.
+        """
+        self.calibration_manager.predict(
+            spectral_library.precursor_df, CalibrationGroups.PRECURSOR
+        )
+        self.calibration_manager.predict(
+            spectral_library.fragment_df, CalibrationGroups.FRAGMENT
+        )
+        return self._create_extraction_handler(spectral_library)
 
     def _create_column_name_handler(self) -> ColumnNameHandler:
         return ColumnNameHandler(
@@ -207,6 +239,10 @@ class PeptideCentricWorkflow(base.WorkflowBase, ABC):
 
         self._save_managers()
 
+        self._calibrate_spectral_library()
+
+    def _calibrate_spectral_library(self) -> None:
+        """Add the calibrated columns of the final calibration to the spectral library."""
         self.calibration_manager.predict(
             self.spectral_library.precursor_df, CalibrationGroups.PRECURSOR
         )
@@ -244,9 +280,10 @@ class PeptideCentricWorkflow(base.WorkflowBase, ABC):
 
         requantification_handler = TransferLibraryRequantificationHandler(
             self.config,
-            self.calibration_manager,
             self.reporter,
-            self._create_extraction_handler,
+            self._create_requantification_extraction_handler,
         )
 
-        return requantification_handler.requantify(psm_df)
+        return requantification_handler.requantify(
+            psm_df, self._requantification_candidates()
+        )

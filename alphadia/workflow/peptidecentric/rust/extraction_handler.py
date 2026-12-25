@@ -1,37 +1,45 @@
 """Extraction handler of the Rust (alphadia-search-rs) backend."""
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
-from alphabase.spectral_library.flat import SpecLibFlat
-from alphadia_search_rs import DIAData as DiaDataRust
 from alphadia_search_rs import (
+    CandidateCollection,
     FeatureSet,
     OptimizationContext,
     PeakGroupQuantification,
     PeakGroupScoring,
     PeakGroupSelection,
     QuantificationParameters,
+    QValueSelection,
     ScoringParameters,
     SelectionParameters,
 )
-from alphadia_search_rs import SpecLibFlat as SpecLibFlatRust
+from alphadia_search_rs import DIAData as DiaDataRust
 
 from alphadia.constants.keys import CalibCols
-from alphadia.fragcomp.utils import candidate_hash
+from alphadia.constants.settings import (
+    QUANT_MS2_TOLERANCE,
+    QUANT_MS2_TOLERANCE_MOBILITY,
+)
+from alphadia.fdr.fdr import CALIBRATION_CROSS_FIT_FOLDS, CROSS_FIT_FOLDS
 from alphadia.raw_data.alpharaw_wrapper import DEFAULT_VALUE_NO_MOBILITY
-from alphadia.raw_data.ztscan_ms1 import Ms1Survey
 from alphadia.reporting.reporting import Pipeline
-from alphadia.search.python.scoring.scoring import CandidateScoring
+from alphadia.search.python.scoring.scoring import (
+    DEFAULT_PRECURSOR_COLUMNS,
+    CandidateScoring,
+)
+from alphadia.utils import release_memory, trim_heap
 from alphadia.workflow.config import Config
 from alphadia.workflow.managers.fdr_manager import FDRManager
 from alphadia.workflow.peptidecentric.column_name_handler import ColumnNameHandler
 from alphadia.workflow.peptidecentric.extraction_handler import ExtractionHandler
+from alphadia.workflow.peptidecentric.rust.library import RustSpectralLibrary
 from alphadia.workflow.peptidecentric.rust.mapper import (
     FINAL_ROUND_EXCLUDED_FEATURES,
-    candidates_to_rust,
-    parse_candidates,
+    candidates_of,
     parse_quantification,
-    speclib_to_rust,
     to_features_df,
 )
 
@@ -62,8 +70,38 @@ def quantification_cycles(fwhm_cycles: float, factor: float) -> dict[str, float 
     }
 
 
+@dataclass(frozen=True)
+class QuantRanges:
+    """Ranges of the fragment intensity of the reported precursors that were measured on the raw file.
+
+    Attributes
+    ----------
+    tolerance_ppm
+        m/z window (+- ppm) of the fragment quantification, derived from the peak width measured on the raw file.
+        None: the fixed tolerance of the backend's data type.
+    isolation_margin
+        m/z by which every isolation window is widened on each side (scanning quadrupole data,
+        `ztscan.quant_q1_fwhm_factor`). 0: the windows of the search.
+    isolation_flank
+        m/z beyond the widened windows, on each side, from which the Q1 baseline of that intensity is taken
+        (`ztscan.quant_q1_baseline_fwhm`). 0: no Q1 baseline.
+    rt_fwhm_factor
+        Retention time range in elution peak widths (FWHM) of the run, where the raw data type sets it
+        (`ztscan.quant_rt_fwhm_factor`). None: `search.quant_rt_fwhm_factor`. 0: the fixed cycles.
+    """
+
+    tolerance_ppm: float | None = None
+    isolation_margin: float = 0.0
+    isolation_flank: float = 0.0
+    rt_fwhm_factor: float | None = None
+
+
 class RustExtractionHandler(ExtractionHandler):
-    """Extraction handler using the Rust (alphadia-search-rs) backend."""
+    """Extraction handler using the Rust (alphadia-search-rs) backend.
+
+    The candidates are a `CandidateCollection` from the selection to the quantification. Only the scored features for
+    the FDR and the quantified precursors and fragments are DataFrames.
+    """
 
     def __init__(
         self,
@@ -73,40 +111,20 @@ class RustExtractionHandler(ExtractionHandler):
         reporter: Pipeline,
         column_name_handler: ColumnNameHandler,
         dia_data: DiaDataRust,
-        spectral_library: SpecLibFlat,
-        quant_tolerance_ppm: float | None = None,
-        ms1_survey: Ms1Survey | None = None,
-        quant_isolation_margin: float = 0.0,
-        quant_isolation_flank: float = 0.0,
-        quant_rt_fwhm_factor: float | None = None,
+        spectral_library: RustSpectralLibrary,
+        quant_ranges: QuantRanges | None = None,
+        *,
+        score_smoothing: bool = False,
     ):
-        """
-        Parameters
-        ----------
-        quant_rt_fwhm_factor : float, optional
-            Retention time range of the fragment intensity of the reported precursors in elution peak widths (FWHM)
-            of the run, where the raw data type sets it (`ztscan.quant_rt_fwhm_factor`). None:
-            `search.quant_rt_fwhm_factor`. 0: the fixed cycles.
-        quant_isolation_margin : float
-            m/z by which every isolation window is widened on each side for the fragment intensity of the reported
-            precursors (scanning quadrupole data, `ztscan.quant_q1_fwhm_factor`). 0: the windows of the search.
-        quant_isolation_flank : float
-            m/z beyond the widened windows, on each side, from which the Q1 baseline of that intensity is taken
-            (`ztscan.quant_q1_baseline_fwhm`). 0: no Q1 baseline.
-        quant_tolerance_ppm : float, optional
-            m/z window (+- ppm) of the fragment quantification, derived from the peak width measured on the raw
-            file. None: `search.quant_tolerance_factor` times the MS2 tolerance of the search.
-        ms1_survey : Ms1Survey, optional
-            MS1 survey spectra of the run. If given, the final scoring gets the precursor evidence in them as
-            additional classifier inputs.
+        """Initialize the handler.
 
-        See superclass documentation for the other parameters.
+        `spectral_library` holds the search values of the current calibration, see `RustSpectralLibrary.calibrated`.
+        `quant_ranges` are the measured ranges of the fragment intensity of the reported precursors. With
+        `score_smoothing`, the fragment correlations of the scoring are taken on XICs smoothed with a Gaussian of the
+        calibrated elution peak width.
         """
-        self._quant_tolerance_ppm = quant_tolerance_ppm
-        self._quant_isolation_margin = quant_isolation_margin
-        self._quant_isolation_flank = quant_isolation_flank
-        self._quant_rt_fwhm_factor = quant_rt_fwhm_factor
-        self._ms1_survey = ms1_survey
+        self._quant_ranges = quant_ranges or QuantRanges()
+        self._score_smoothing = score_smoothing
         super().__init__(
             config,
             optimization_context,
@@ -116,169 +134,199 @@ class RustExtractionHandler(ExtractionHandler):
             dia_data,
             spectral_library,
         )
+        self._spectral_library: RustSpectralLibrary = spectral_library
 
-        fragment_mz_column = column_name_handler.get_fragment_mz_column()
-        if fragment_mz_column not in spectral_library.fragment_df.columns:
-            # a library built during the search (requantification) has no initial fragment m/z of its own
-            fragment_mz_column = CalibCols.MZ_LIBRARY
-        self._speclib_rust: SpecLibFlatRust = speclib_to_rust(
-            spectral_library,
-            rt_column=column_name_handler.get_rt_column(),
-            precursor_mz_column=column_name_handler.get_precursor_mz_column(),
-            fragment_mz_column=fragment_mz_column,
-        )
+    @property
+    def spectral_library(self) -> RustSpectralLibrary:
+        """The library view this handler searches, with the search values of its calibration."""
+        return self._spectral_library
 
-    def _select_candidates(self) -> pd.DataFrame:
-        """Select candidates using the Rust backend.
+    def select_candidates(
+        self, *, q_value_selection: QValueSelection | None
+    ) -> CandidateCollection:
+        """Select the candidates of the library.
 
-        See superclass documentation for interface details.
+        Parameters
+        ----------
+        q_value_selection : QValueSelection | None
+            If given, the selection fits the selection score of this run on its high-confidence precursors and keeps the
+            candidates down to its maximum q-value, see `alphadia_search_rs.QValueSelection`. None selects all
+            candidates.
         """
+        self._reporter.log_string(
+            f"Extracting batch of {self._spectral_library.num_precursors} precursors",
+            verbosity="progress",
+        )
         self._log_parameters()
 
         selection_params = SelectionParameters()
         selection_params.update(
             {
                 "fwhm_rt": self._optimization_context.fwhm_rt,
-                # 'kernel_size': 20,  # 15?
+                "fwhm_mobility": self._optimization_context.fwhm_mobility,
                 "top_k_fragments": self._config["search"]["top_k_fragments_selection"],
                 "peak_length": self._config["search"]["quant_window"],
                 "mass_tolerance": self._optimization_context.ms2_error,
                 "rt_tolerance": self._optimization_context.rt_error,
+                "mobility_tolerance": self._optimization_context.mobility_error,
                 "candidate_count": self._optimization_context.num_candidates,
                 "rt_prior": self._optimization_context.rt_prior,
+                "mobility_prior": self._optimization_context.mobility_prior,
             }
         )
 
         candidates = PeakGroupSelection(selection_params).search(
-            self._dia_data, self._speclib_rust
+            self._dia_data,
+            self._spectral_library.speclib,
+            q_value_selection,
         )
-
-        return parse_candidates(candidates, self._spectral_library, self._dia_data)
+        if q_value_selection is None:
+            selected_by = ""
+        else:
+            selected_by = (
+                f" within a q-value of {q_value_selection.max_q_value} for "
+                f"{len(q_value_selection.high_confidence_precursor_idx):,} high-confidence precursors"
+            )
+        self._reporter.log_string(
+            f"Selected {len(candidates):,} candidates{selected_by}"
+        )
+        return candidates
 
     def score_candidates(
         self,
-        candidates_df: pd.DataFrame,
+        candidates: CandidateCollection,
         feature_set: FeatureSet,
     ) -> pd.DataFrame:
         """Score candidates.
 
         Parameters
         ----------
-        candidates_df : pd.DataFrame
-            DataFrame with selected candidates
+        candidates : CandidateCollection
+            Selected candidates
         feature_set : FeatureSet
-            `FeatureSet.Calibration` for the calibration rounds, `FeatureSet.Full` for the final round
+            `FeatureSet.Calibration` for the calibration rounds, `FeatureSet.Ms1Calibration` for the MS1 calibration
+            after them, `FeatureSet.Full` for the final round
+
         Returns
         -------
         pd.DataFrame
             precursors dataframe with results from scoring (= features)
         """
-        candidates = candidates_to_rust(candidates_df, self._dia_data)
+        if feature_set == FeatureSet.Full:
+            self._log_missing_ms1()
 
         scoring_params = ScoringParameters()
         scoring_params.update(
             {
                 "top_k_fragments": self._config["search"]["top_k_fragments_scoring"],
                 "mass_tolerance": self._optimization_context.ms2_error,
+                "mobility_tolerance": self._optimization_context.mobility_error,
+                "ms1_mass_tolerance": self._optimization_context.ms1_error,
                 "feature_set": feature_set,
             }
         )
-
+        if self._score_smoothing:
+            # the kernel is the elution peak width of this file from the calibration (seconds)
+            fwhm_rt = float(self._optimization_context.fwhm_rt)
+            if not hasattr(scoring_params, "smooth_fwhm_rt"):
+                self._reporter.log_string(
+                    "search.score_smoothing is set but the backend cannot smooth the XICs of the scoring",
+                    verbosity="warning",
+                )
+            elif np.isfinite(fwhm_rt) and fwhm_rt > 0:
+                scoring_params.update({"smooth_fwhm_rt": fwhm_rt})
+                if feature_set == FeatureSet.Full:
+                    self._reporter.log_string(
+                        f"fragment correlations on XICs smoothed with a Gaussian of {fwhm_rt:.2f} s FWHM",
+                        verbosity="progress",
+                    )
         candidate_features = PeakGroupScoring(scoring_params).score(
-            self._dia_data, self._speclib_rust, candidates
+            self._dia_data, self._spectral_library.speclib, candidates
         )
-
+        if feature_set == FeatureSet.Full:
+            # the scoring threads leave free memory in the heap, which the next steps would otherwise add to
+            trim_heap()
         features_df = to_features_df(candidate_features, self._spectral_library)
-        if self._ms1_survey is not None and feature_set == FeatureSet.Full:
-            features_df = self._add_ms1_features(features_df)
+        del candidate_features
+        if feature_set == FeatureSet.Full:
+            release_memory()
         return features_df
 
-    def _add_ms1_features(self, features_df: pd.DataFrame) -> pd.DataFrame:
-        """Add the precursor evidence of the MS1 survey spectra to scored candidates.
-
-        The sums are taken within the MS2 tolerance of the search around the library m/z of the precursor: MS1 and
-        MS2 peaks come from the same analyser.
-        """
-        precursor_df = self._spectral_library.precursor_df
-        from_library = precursor_df.set_index("precursor_idx").loc[
-            features_df["precursor_idx"].to_numpy(),
-            [c for c in ("charge", "i_0", "i_1") if c in precursor_df.columns],
-        ]
-        library_isotope_ratio = (
-            (
-                (from_library["i_1"].to_numpy() + 1e-3)
-                / (from_library["i_0"].to_numpy() + 1e-3)
-            )
-            if "i_1" in from_library.columns
-            else None
+    def _log_missing_ms1(self) -> None:
+        """Log why the MS1 features are 0, if the raw file has no MS1 scans or the library no isotope abundances."""
+        if not self._dia_data.has_ms1:
+            reason = "the raw file has no MS1 scans"
+        elif not self._spectral_library.has_isotopes:
+            reason = "the library has no isotope abundances (i_0, i_1, ...)"
+        else:
+            return
+        self._reporter.log_string(
+            f"The MS1 features are 0 for this raw file: {reason}.", verbosity="warning"
         )
-        ms1_features_df = self._ms1_survey.precursor_features(
-            features_df[CalibCols.MZ_LIBRARY].to_numpy(),
-            from_library["charge"].to_numpy(),
-            features_df["rt_observed"].to_numpy(),
-            self._optimization_context.ms2_error,
-            library_isotope_ratio,
-        )
-        ms1_features_df.index = features_df.index
-        return pd.concat([features_df, ms1_features_df], axis=1)
 
     def quantify_candidates(
         self,
-        candidates_df: pd.DataFrame,
+        candidates: CandidateCollection,
         precursor_fdr_df: pd.DataFrame | None,
         top_k_fragments: int | None = None,
+        *,
+        fragment_isotopes: bool = False,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Quantify candidates using the Rust backend.
 
-        See superclass documentation for interface details.
-        """
-        candidates_collection = candidates_to_rust(candidates_df, self._dia_data)
+        Parameters
+        ----------
+        candidates : CandidateCollection
+            The candidates to quantify. Their precursors must be in the spectral library of this handler.
+        precursor_fdr_df : pd.DataFrame | None
+            Post-FDR precursors. If given, the quantified precursors get their FDR columns.
+        top_k_fragments : int, optional
+            Number of fragments to quantify per precursor. If None, the quantification uses its default.
+        fragment_isotopes : bool
+            If True, each fragment whose M+1 peak cannot overlap a peak of a different ion gets one more fragment row
+            for its M+1 peak. The `isotope` column tells the rows apart.
 
-        # run quantification
+        Returns
+        -------
+        tuple[pd.DataFrame, pd.DataFrame]
+            The quantified precursors and fragments. Each precursor has the selection score and the peak group of its
+            candidate.
+        """
         quant_params = QuantificationParameters()
-        # Fragment intensity = the trace around the apex minus its off-peak level, read within a window as wide as
-        # the peak (SCIEX_8600.md, 3.9): derived from the peak width measured on the file, or, for a file without
-        # that measurement, a multiple of the MS2 tolerance of the search. A backend without these parameters
-        # ignores them and keeps its plain sum within its built-in 7 ppm.
-        search_config = self._config["search"]
-        quant_tolerance_ppm = (
-            self._quant_tolerance_ppm
-            if self._quant_tolerance_ppm is not None
-            else search_config["quant_tolerance_factor"]
-            * self._optimization_context.ms2_error
-        )
-        quant_params.update(
-            {
-                "background_subtraction": search_config["quant_background_subtraction"],
-                "intensity_tolerance_ppm": quant_tolerance_ppm,
-            }
-        )
         if top_k_fragments is not None:
             quant_params.update({"top_k_fragments": top_k_fragments})
+        quant_params.update({"fragment_isotopes": fragment_isotopes})
+        ranges = self._quant_ranges
+        if ranges.tolerance_ppm is not None:
+            # a window as wide as the peak, from the peak width measured on the file
+            tolerance_ppm = ranges.tolerance_ppm
+        elif self._dia_data.has_mobility:
+            tolerance_ppm = QUANT_MS2_TOLERANCE_MOBILITY
+        else:
+            tolerance_ppm = QUANT_MS2_TOLERANCE
+        quant_params.update({"tolerance_ppm": tolerance_ppm})
         # The ranges below apply to the reported precursors only (the call after the final FDR): the quantification
-        # inside the calibration rounds and for fragment competition keeps the ranges of the search, so the
-        # identifications cannot depend on them.
+        # for fragment competition keeps the ranges of the search, so the identifications cannot depend on them.
+        # A backend without these parameters ignores them.
+        search_config = self._config["search"]
         if precursor_fdr_df is not None:
-            if self._quant_isolation_margin > 0:
-                # the intensity is read from a wider Q1 range than the search used (ztscan.quant_q1_fwhm_factor)
-                quant_params.update(
-                    {
-                        "intensity_isolation_margin_lower": self._quant_isolation_margin,
-                        "intensity_isolation_margin_upper": self._quant_isolation_margin,
-                    }
-                )
-            if self._quant_isolation_flank > 0:
-                quant_params.update(
-                    {"intensity_isolation_flank": self._quant_isolation_flank}
-                )
+            quant_params.update(
+                {
+                    "background_subtraction": search_config[
+                        "quant_background_subtraction"
+                    ],
+                    "isolation_margin": ranges.isolation_margin,
+                    "isolation_flank": ranges.isolation_flank,
+                }
+            )
             rt_factor = (
-                self._quant_rt_fwhm_factor
-                if self._quant_rt_fwhm_factor is not None
+                ranges.rt_fwhm_factor
+                if ranges.rt_fwhm_factor is not None
                 else search_config["quant_rt_fwhm_factor"]
             )
             if rt_factor > 0:
                 fwhm = self._elution_fwhm_cycles(
-                    candidates_df, precursor_fdr_df, quant_params
+                    candidates, precursor_fdr_df, quant_params
                 )
                 if fwhm is not None:
                     cycles = quantification_cycles(fwhm, rt_factor)
@@ -291,24 +339,25 @@ class RustExtractionHandler(ExtractionHandler):
                         verbosity="progress",
                     )
 
-        peak_group_quantification = PeakGroupQuantification(quant_params)
-        quantified_lib = peak_group_quantification.quantify(
-            self._dia_data, self._speclib_rust, candidates_collection
+        quantified_lib = PeakGroupQuantification(quant_params).quantify(
+            self._dia_data, self._spectral_library.speclib, candidates
         )
-        precursor_df, fragments_df = parse_quantification(quantified_lib)
-
-        # merge in missing columns
-        precursor_df = CandidateScoring.merge_candidate_data(
-            precursor_df, candidates_df
+        precursor_df, fragments_df = parse_quantification(
+            quantified_lib, self._dia_data
         )
 
         precursor_df = self.add_columns_from_library(precursor_df)
 
         if precursor_fdr_df is not None:
-            # fwhm_rt is a scoring feature (not produced by quantification), so it is
+            # The peak widths and the observed mobility come from scoring, not from quantification, so they are
             # carried over from the post-FDR precursors into the quantified output.
+            scoring_columns = ["fwhm_rt"]
+            if self._dia_data.has_mobility:
+                scoring_columns += ["fwhm_mobility", CalibCols.MOBILITY_OBSERVED]
             precursor_df = precursor_df.merge(
-                precursor_fdr_df[["precursor_idx", "rank", "qval", "proba", "fwhm_rt"]],
+                precursor_fdr_df[
+                    ["precursor_idx", "rank", "qval", "proba", *scoring_columns]
+                ],
                 on=["precursor_idx", "rank"],
                 how="left",
             )
@@ -317,7 +366,7 @@ class RustExtractionHandler(ExtractionHandler):
 
     def _elution_fwhm_cycles(
         self,
-        candidates_df: pd.DataFrame,
+        candidates: CandidateCollection,
         precursor_fdr_df: pd.DataFrame,
         quant_params: QuantificationParameters,
     ) -> float | None:
@@ -341,24 +390,21 @@ class RustExtractionHandler(ExtractionHandler):
         if "decoy" in confident.columns:
             confident = confident[confident["decoy"] == 0]
         confident = confident.nsmallest(ELUTION_FWHM_SAMPLE, "proba")
-        sample = candidates_df.merge(
-            confident[["precursor_idx", "rank"]], on=["precursor_idx", "rank"]
-        )
         widths = (
             np.asarray(
                 quantification.elution_fwhm(
                     self._dia_data,
-                    self._speclib_rust,
-                    candidates_to_rust(sample, self._dia_data),
+                    self._spectral_library.speclib,
+                    candidates_of(candidates, confident),
                 )
             )
-            if len(sample) > 0
+            if len(confident) > 0
             else np.zeros(0)
         )
         widths = widths[widths > 0]
         if len(widths) < ELUTION_FWHM_MIN_PRECURSORS:
             self._reporter.log_string(
-                f"elution peak width measurable on only {len(widths)} of {len(sample)} confident precursors: "
+                f"elution peak width measurable on only {len(widths)} of {len(confident)} confident precursors: "
                 "fragment quantification keeps its fixed cycles",
                 verbosity="warning",
             )
@@ -380,99 +426,94 @@ class RustExtractionHandler(ExtractionHandler):
         pd.DataFrame
             DataFrame with added columns
         """
+        library = self._spectral_library
+        rt_column = library.rt_column
+        mobility_column = library.mobility_column
+        precursor_mz_column = library.precursor_mz_column
+        precursor_df_columns = DEFAULT_PRECURSOR_COLUMNS + ["elution_group_idx"]
+        isotope_columns = [c for c in library.columns if c.startswith("i_")]
+        library_columns = list(
+            dict.fromkeys(
+                precursor_df_columns
+                + isotope_columns
+                + [rt_column, mobility_column, precursor_mz_column]
+            )
+        )
         features_or_precursor_df = CandidateScoring.merge_precursor_data(
             features_or_precursor_df,
-            self._spectral_library.precursor_df,
-            rt_column=self._column_name_handler.get_rt_column(),
-            mobility_column=self._column_name_handler.get_mobility_column(),
-            precursor_mz_column=self._column_name_handler.get_precursor_mz_column(),
+            library.get_precursor_df(
+                features_or_precursor_df["precursor_idx"].to_numpy(),
+                columns=library_columns,
+            ),
+            rt_column=rt_column,
+            mobility_column=mobility_column,
+            precursor_mz_column=precursor_mz_column,
+            precursor_df_columns=precursor_df_columns,
         )
 
         features_or_precursor_df[CalibCols.MZ_OBSERVED] = features_or_precursor_df[
             CalibCols.MZ_LIBRARY
         ]  # required for transfer library building
 
-        # dummy values required to satisfy some downstream calculations
-        features_or_precursor_df["fwhm_mobility"] = -1
-        features_or_precursor_df[CalibCols.MOBILITY_OBSERVED] = (
-            DEFAULT_VALUE_NO_MOBILITY
-        )
+        if not self._dia_data.has_mobility:
+            # Data without ion mobility has no mobility peak. Later steps need these columns, so they get placeholder
+            # values.
+            features_or_precursor_df["fwhm_mobility"] = -1
+            features_or_precursor_df[CalibCols.MOBILITY_OBSERVED] = (
+                DEFAULT_VALUE_NO_MOBILITY
+            )
 
         return features_or_precursor_df
 
-    def perform_fdr_and_filter_candidates(
+    def perform_fdr(
         self,
         features_df: pd.DataFrame,
-        candidates_df: pd.DataFrame,
-        df_fragments: pd.DataFrame | None = None,
+        fragments: pd.DataFrame | CandidateCollection,
+        *,
         final_round: bool = False,
-        train_on_best_candidate: bool = False,
         max_qval: float | None = None,
-    ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Perform FDR on features and filter candidates accordingly.
+    ) -> pd.DataFrame:
+        """Perform FDR on the scored candidates.
 
         Parameters
         ----------
         features_df : pd.DataFrame
             DataFrame with features (scored candidates)
-
-        candidates_df : pd.DataFrame
-            DataFrame with candidates
-
-        df_fragments : pd.DataFrame, optional
-            Quantified fragments of all candidates. If not given, the fragments of the
-            candidates that enter fragment competition are quantified on demand.
-
+        fragments : pd.DataFrame | CandidateCollection
+            The quantified fragments of all candidates of `features_df`, or these candidates. For candidates, only
+            the candidates that enter fragment competition are quantified.
         final_round : bool, default=False
-            Whether this is the FDR of the final search, which leaves `FINAL_ROUND_EXCLUDED_FEATURES` out.
-        train_on_best_candidate : bool, optional
-            Train the classifier only on the most target-like candidate of each precursor.
+            Whether this is the FDR of the final search. It leaves `FINAL_ROUND_EXCLUDED_FEATURES` out, trains only on the
+            most target-like candidate of each precursor and is cross-fitted in `CROSS_FIT_FOLDS` folds. A calibration
+            round trains on all candidates, in `CALIBRATION_CROSS_FIT_FOLDS` folds.
         max_qval : float, optional
             Keep the precursors up to this q-value instead of `fdr.fdr`.
 
         Returns
         -------
-        tuple[pd.DataFrame, pd.DataFrame]
-            Filtered candidates dataframe and post-FDR precursor dataframe
+        pd.DataFrame
+            Post-FDR precursors up to the q-value threshold. Use `candidates_of` to select their candidates.
         """
 
-        features_df["_candidate_idx"] = candidate_hash(
-            features_df["precursor_idx"].values, features_df["rank"].values
-        )
-        candidates_df["_candidate_idx"] = candidate_hash(
-            candidates_df["precursor_idx"].values, candidates_df["rank"].values
-        )
-
-        def quantified_fragments(psm_df: pd.DataFrame) -> pd.DataFrame:
+        def fragments_of(psm_df: pd.DataFrame) -> pd.DataFrame:
+            if isinstance(fragments, pd.DataFrame):
+                return fragments
             # Fragment competition needs observed fragments, which scoring does not return.
             # Quantifying only the PSMs that enter competition avoids quantifying every candidate.
-            competing = candidates_df[
-                candidates_df["_candidate_idx"].isin(psm_df["_candidate_idx"])
-            ].drop(columns="_candidate_idx")
-            _, fragments_df = self.quantify_candidates(competing, None)
+            _, fragments_df = self.quantify_candidates(
+                candidates_of(fragments, psm_df), None
+            )
             return fragments_df
 
-        # apply FDR to PSMs
-        precursor_fdr_df = self._fdr_manager.fit_predict(
+        precursor_fdr_df = self._fdr_manager.cross_fit_predict(
             features_df,
-            decoy_strategy="precursor",  # TODO support channel_wise, raise error for now
+            n_folds=CROSS_FIT_FOLDS if final_round else CALIBRATION_CROSS_FIT_FOLDS,
             competitive=self._config["fdr"]["competitive_scoring"],
-            df_fragments=df_fragments,
-            fragment_provider=quantified_fragments if df_fragments is None else None,
+            fragment_provider=fragments_of,
             excluded_columns=FINAL_ROUND_EXCLUDED_FEATURES if final_round else (),
-            train_on_best_candidate=train_on_best_candidate,
-            # the calibration rounds only need confident precursors to calibrate on
-            single_classifier=not final_round,
+            train_on_best_candidate=final_round,
         )
-        precursor_fdr_df = precursor_fdr_df[
+        return precursor_fdr_df[
             precursor_fdr_df["qval"]
             <= (self._config["fdr"]["fdr"] if max_qval is None else max_qval)
         ]
-
-        # filter2: candidates by precursors
-        candidates_filtered = candidates_df[
-            candidates_df["_candidate_idx"].isin(precursor_fdr_df["_candidate_idx"])
-        ].copy()
-        del candidates_filtered["_candidate_idx"]
-
-        return candidates_filtered, precursor_fdr_df

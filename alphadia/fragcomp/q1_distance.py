@@ -7,6 +7,8 @@ therefore all candidates within a precursor m/z distance, whatever window they w
 """
 
 import logging
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal
 
 import numba
 import numpy as np
@@ -15,7 +17,18 @@ import pandas as pd
 from alphadia.constants.keys import CalibCols
 from alphadia.fragcomp.utils import add_frag_start_stop_idx, candidate_hash
 
+if TYPE_CHECKING:
+    from alphadia_search_rs import DIAData as DiaDataRust
+
 logger = logging.getLogger(__name__)
+
+# Peak widths and fragment mass errors needed to measure a fragment competition tolerance on the raw file. The first
+# calibration rounds have fewer and use the fixed tolerances.
+MIN_VALUES_FOR_COMPETITION_TOLERANCE = 200
+# PSMs up to this q-value give the fragment mass errors that the fragment m/z tolerance is measured on.
+COMPETITION_TOLERANCE_MAX_QVAL = 0.01
+# The fragment m/z tolerance is this factor times the robust standard deviation (IQR / 1.349) of the mass errors.
+COMPETITION_MASS_TOLERANCE_FACTOR = 2.5
 
 # Number of fragment m/z two candidates need to have in common to compete, as in the Rust sweep.
 MIN_SHARED_FRAGMENTS = 3
@@ -131,3 +144,96 @@ def compete_for_fragments_by_q1_distance(
     valid[by_mz] = valid_by_mz
 
     return psm_df.drop(columns=["_frag_start_idx", "_frag_stop_idx"])[valid]
+
+
+def measured_competition_tolerances(
+    psm_df: pd.DataFrame, frag_df: pd.DataFrame
+) -> tuple[float | None, float | None]:
+    """Measure the retention time and the fragment m/z tolerance of fragment competition on the competing PSMs.
+
+    Returns
+    -------
+    rt_tolerance, mass_tolerance : float | None
+        One elution peak FWHM in seconds, the median over the PSMs with a measured width, and
+        `COMPETITION_MASS_TOLERANCE_FACTOR` times the robust standard deviation of the fragment mass errors of the
+        targets up to `COMPETITION_TOLERANCE_MAX_QVAL`, in ppm. None for a tolerance with too few values to measure
+        it on.
+    """
+    rt_tolerance = None
+    if "fwhm_rt" in psm_df.columns:
+        widths = psm_df["fwhm_rt"].to_numpy(dtype=np.float64)
+        widths = widths[np.isfinite(widths) & (widths > 0)]
+        if len(widths) >= MIN_VALUES_FOR_COMPETITION_TOLERANCE:
+            rt_tolerance = float(np.median(widths))
+
+    mass_tolerance = None
+    if "mass_error" in frag_df.columns:
+        confident = (psm_df["qval"].to_numpy() <= COMPETITION_TOLERANCE_MAX_QVAL) & (
+            psm_df["_decoy"].to_numpy() == 0
+        )
+        is_confident = np.isin(
+            candidate_hash(
+                frag_df["precursor_idx"].to_numpy(), frag_df["rank"].to_numpy()
+            ),
+            candidate_hash(
+                psm_df["precursor_idx"].to_numpy()[confident],
+                psm_df["rank"].to_numpy()[confident],
+            ),
+        )
+        mass_errors = frag_df["mass_error"].to_numpy()[is_confident]
+        mass_errors = mass_errors[np.isfinite(mass_errors) & (mass_errors != 0)]
+        if len(mass_errors) >= MIN_VALUES_FOR_COMPETITION_TOLERANCE:
+            q25, q75 = np.percentile(mass_errors, [25, 75])
+            mass_tolerance = COMPETITION_MASS_TOLERANCE_FACTOR * float(
+                (q75 - q25) / 1.349
+            )
+    return rt_tolerance, mass_tolerance
+
+
+@dataclass(frozen=True)
+class Q1DistanceCompetition:
+    """Fragment competition for raw data whose isolation windows overlap (Sciex ZT Scan).
+
+    Attributes
+    ----------
+    q1_distance
+        PSMs compete whose precursor m/z differ by at most this many Th.
+    rt_tolerance
+        Retention time tolerance in seconds, or "fwhm" for one elution peak FWHM of the raw file: the median of the
+        `fwhm_rt` of the competing PSMs. Two precursors closer than one peak width are not resolved in time.
+    """
+
+    q1_distance: float
+    rt_tolerance: float | Literal["fwhm"] = "fwhm"
+
+    def compete(
+        self, psm_df: pd.DataFrame, frag_df: pd.DataFrame, dia_data: "DiaDataRust"
+    ) -> pd.DataFrame:
+        """Return the PSMs that keep their fragments.
+
+        The fragment m/z tolerance is measured on the PSMs (`measured_competition_tolerances`), and so is the
+        retention time tolerance if it is "fwhm". Until the PSMs give enough values to measure them, the PSMs of one
+        window group compete with the fixed tolerances of `alphadia.fragcomp.fragcomp.compete_for_fragments`.
+        """
+        # imported here: that module needs the compiled backend, which the sweep of this module does not
+        from alphadia.fragcomp.fragcomp import compete_for_fragments
+
+        rt_tolerance, mass_tolerance = measured_competition_tolerances(psm_df, frag_df)
+        if self.rt_tolerance != "fwhm":
+            rt_tolerance = float(self.rt_tolerance)
+        n_before = len(psm_df)
+        if rt_tolerance is None or mass_tolerance is None:
+            psm_df = compete_for_fragments(psm_df, frag_df, dia_data)
+            logger.info(
+                "fragment competition within a window group and the fixed tolerances (too few PSMs to measure the "
+                f"tolerances): {len(psm_df):,} of {n_before:,} PSMs kept"
+            )
+            return psm_df
+        psm_df = compete_for_fragments_by_q1_distance(
+            psm_df, frag_df, self.q1_distance, rt_tolerance, mass_tolerance
+        )
+        logger.info(
+            f"fragment competition within {self.q1_distance:.2f} Th, {rt_tolerance:.2f} s and "
+            f"{mass_tolerance:.1f} ppm: {len(psm_df):,} of {n_before:,} PSMs kept"
+        )
+        return psm_df

@@ -6,6 +6,7 @@ import pandas as pd
 from alphabase.peptide.fragment import get_charged_frag_types
 from alphabase.spectral_library.base import SpecLibBase
 from alphabase.spectral_library.flat import SpecLibFlat
+from alphadia_search_rs import CandidateCollection
 
 from alphadia.constants.keys import CalibCols
 from alphadia.fragcomp.utils import add_frag_start_stop_idx, candidate_hash
@@ -14,10 +15,6 @@ from alphadia.search.python.scoring.utils import (
     candidate_features_to_candidates,
 )
 from alphadia.workflow.config import Config
-from alphadia.workflow.managers.calibration_manager import (
-    CalibrationGroups,
-    CalibrationManager,
-)
 from alphadia.workflow.peptidecentric.extraction_handler import ExtractionHandler
 
 
@@ -29,16 +26,21 @@ class TransferLibraryRequantificationHandler:
     def __init__(
         self,
         config: Config,
-        calibration_manager: CalibrationManager,
         reporter: Pipeline,
         create_extraction_handler: Callable[[SpecLibFlat], ExtractionHandler],
     ):
+        """Initialize the handler.
+
+        `create_extraction_handler` creates the extraction handler for the candidate library with the current
+        calibration.
+        """
         self._config = config
-        self._calibration_manager = calibration_manager
         self._reporter = reporter
         self._create_extraction_handler = create_extraction_handler
 
-    def requantify(self, psm_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def requantify(
+        self, psm_df: pd.DataFrame, candidates: CandidateCollection | None = None
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Requantify confident precursor identifications for transfer learning.
 
         Parameters
@@ -46,6 +48,9 @@ class TransferLibraryRequantificationHandler:
 
         psm_df: pd.DataFrame
             Dataframe with peptide identifications
+
+        candidates: CandidateCollection, optional
+            The candidates of the PSMs, for the Rust backend. If None, the PSMs themselves are quantified.
 
         Returns
         -------
@@ -73,18 +78,6 @@ class TransferLibraryRequantificationHandler:
         )
 
         self._reporter.log_string(
-            "Calibrating library",
-        )
-
-        # calibrate
-        self._calibration_manager.predict(
-            candidate_speclib_flat.precursor_df, CalibrationGroups.PRECURSOR
-        )
-        self._calibration_manager.predict(
-            candidate_speclib_flat.fragment_df, CalibrationGroups.FRAGMENT
-        )
-
-        self._reporter.log_string(
             f"quantifying {len(scored_candidates):,} precursors with {len(candidate_speclib_flat.fragment_df):,} fragments",
         )
 
@@ -94,7 +87,7 @@ class TransferLibraryRequantificationHandler:
         # this works fine as there is no index pointing from the precursors to the fragments
         # only the fragments are indexed by precursor_idx and rank
         _, frag_df = extraction_handler.quantify_candidates(
-            scored_candidates,
+            scored_candidates if candidates is None else candidates,
             None,
             # Use all fragments ever expected, needs to be larger than charged_frag_types(8)*max_sequence_len(100?)
             top_k_fragments=9999,

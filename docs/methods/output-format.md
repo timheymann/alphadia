@@ -22,6 +22,8 @@ output/
 └── figures/
 ```
 
+With `search_output.enabled: false`, the search writes only `quant/`, `speclib.hdf` and `frozen_config.yaml`.
+
 ## Multi-Step Search
 AlphaDIA supports multi-step searches to improve identification rates through transfer learning and match-between-runs (MBR). When these features are enabled, the output is organized into subdirectories, with each step producing its own intermediate results. The output of the final step will always be in the root of the output directory.
 
@@ -48,7 +50,7 @@ The final results will still be saved in the `output` folder.
 |------|-------------|
 | `precursors.parquet` | Main output with precursor-level information, quantification, and scoring |
 | `stats.tsv` | Summary statistics and quality metrics per run/channel |
-| `pg.matrix.parquet` | Protein group quantification matrix across all samples |
+| `pg.matrix.parquet` | Protein group quantification matrix across all samples (if enabled) |
 | `peptide.matrix.parquet` | Peptide-level quantification matrix (if enabled) |
 | `precursor.matrix.parquet` | Precursor-level quantification matrix (if enabled) |
 | `internal.tsv` | Internal statistics and metadata from the search |
@@ -110,7 +112,7 @@ Format: one row per identified precursor per run.
 
 **Notes:**
 - Mobility columns are only present for ion mobility data
-- `precursor.mz.calibrated` is calculated only if the MS1 spectra in the raw file follow a DIA cycle. Currently not calculated when using the `rust` extraction backend.
+- `precursor.mz.calibrated` is calculated only with the `rust` extraction backend and only if the raw file has MS1 spectra.
 - LFQ intensities are only present when label-free quantification is enabled
 - Decoy precursors (`decoy=1`) are typically filtered out unless `keep_decoys` is enabled
 - The `precursor.proba` value represents the decoy probability score (lower is better for target hits)

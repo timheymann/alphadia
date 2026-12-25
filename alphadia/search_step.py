@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import pandas as pd
 import torch
 from alphabase.constants import modification
 from alphabase.spectral_library.base import SpecLibBase
@@ -40,10 +41,12 @@ from alphadia.libtransform.harmonize import (
 )
 from alphadia.libtransform.loader import DynamicLoader
 from alphadia.libtransform.multiplex import MultiplexLibrary
-from alphadia.libtransform.prediction import PeptDeepPrediction
+from alphadia.outputtransform.grouping import (
+    count_library_peptides_per_annotation,
+)
 from alphadia.outputtransform.search_plan_output import SearchPlanOutput
 from alphadia.reporting.reporting import init_logging, move_existing_file
-from alphadia.utils import expand_path
+from alphadia.utils import expand_path, release_memory
 from alphadia.workflow.base import WorkflowBase, get_quant_path
 from alphadia.workflow.config import (
     MODIFICATIONS_DELIM,
@@ -57,6 +60,7 @@ from alphadia.workflow.peptidecentric.peptidecentric import PeptideCentricWorkfl
 from alphadia.workflow.peptidecentric.python.workflow import (
     PythonPeptideCentricWorkflow,
 )
+from alphadia.workflow.peptidecentric.rust.library import RustSpectralLibrary
 from alphadia.workflow.peptidecentric.rust.workflow import RustPeptideCentricWorkflow
 
 SPECLIB_FILE_NAME = "speclib.hdf"
@@ -129,7 +133,7 @@ class SearchStep:
         self.library_path = self._config[ConfigKeys.LIBRARY_PATH]
         self.fasta_path_list = self._config[ConfigKeys.FASTA_PATHS]
 
-        self.spectral_library: SpecLibFlat | None = None
+        self.spectral_library: SpecLibFlat | RustSpectralLibrary | None = None
 
         self._init_alphabase()
 
@@ -247,12 +251,17 @@ class SearchStep:
         return self._config
 
     @property
-    def spectral_library(self) -> SpecLibFlat:
-        """Flattened Spectral Library."""
+    def spectral_library(self) -> SpecLibFlat | RustSpectralLibrary | None:
+        """Flattened spectral library.
+
+        It is an alphabase `SpecLibFlat` for the Python backend and a `RustSpectralLibrary` for the Rust backend.
+        """
         return self._spectral_library
 
     @spectral_library.setter
-    def spectral_library(self, spectral_library: SpecLibFlat) -> None:
+    def spectral_library(
+        self, spectral_library: SpecLibFlat | RustSpectralLibrary | None
+    ) -> None:
         self._spectral_library = spectral_library
 
     def _init_alphabase(self):
@@ -312,6 +321,11 @@ class SearchStep:
                 )
 
             logger.progress("Loading library (type: flat) from disk..")
+            if self._is_rust_backend(self.config, []):
+                self.spectral_library = RustSpectralLibrary.from_hdf(self.library_path)
+                self.spectral_library.log_stats()
+                return
+
             speclib_flat = SpecLibFlat()
             speclib_flat.load_hdf(self.library_path)
             LogFlatLibraryStats()(speclib_flat)
@@ -328,6 +342,9 @@ class SearchStep:
         thread_count = general_config["thread_count"]
 
         if prediction_config["enabled"]:
+            # imported here so that searches without prediction do not import peptdeep
+            from alphadia.libtransform.prediction import PeptDeepPrediction
+
             logger.progress("Predicting library properties.")
 
             pept_deep_prediction = PeptDeepPrediction(
@@ -386,18 +403,9 @@ class SearchStep:
             logger.info(f"Saving library to {library_path}")
             spectral_library.save_hdf(library_path)
 
-        # The MBR library is built from the library as it is here, before decoys are added and it is flattened. It was
-        # written to disk for that and read back after the search (with 10.7 M entries: 1 min to write, 2 min to read);
-        # a copy in memory is the same library without the round trip.
-        self._base_spectral_library = None
-        if general_config["save_mbr_library"]:
-            self._base_spectral_library = spectral_library.copy()
-            if "mod_seq_charge_hash" not in self._base_spectral_library.precursor_df:
-                self._base_spectral_library.hash_precursor_df()
-
         # 4. prepare library for search
         # This part is always performed, even if a fully compliant library is provided
-        prepare_pipeline = ProcessingPipeline(
+        flatten_pipeline = ProcessingPipeline(
             [
                 DecoyGenerator(
                     decoy_type=self.config["fdr"]["decoy_type"],
@@ -410,12 +418,18 @@ class SearchStep:
                     ),
                     self.config["search"]["min_fragment_intensity"],
                 ),
-                InitFlatColumns(),
-                LogFlatLibraryStats(),
             ]
         )
+        flat_library = flatten_pipeline(spectral_library)
+        # the flat library holds all values that the search needs, so the dense fragment tables are released
+        spectral_library = None
+        release_memory()
 
-        self.spectral_library = prepare_pipeline(spectral_library)
+        prepare_pipeline = ProcessingPipeline(
+            [InitFlatColumns(), LogFlatLibraryStats()]
+        )
+        self.spectral_library = prepare_pipeline(flat_library)
+        flat_library = None
 
         if self.config["multiplexing"]["enabled"]:
             self._validate_multiplexing()
@@ -424,6 +438,13 @@ class SearchStep:
             library_path = os.path.join(self.output_folder, SPECLIB_FLAT_FILE_NAME)
             logger.info(f"Saving flat library to {library_path}")
             self.spectral_library.save_hdf(library_path)
+
+        if self._is_rust_backend(self.config, []):
+            logger.progress("Converting spectral library for alphadia-search-rs")
+            self.spectral_library = RustSpectralLibrary.from_speclib(
+                self.spectral_library
+            )
+            release_memory()
 
     def _validate_multiplexing(self):
         """Validate that the spectral library contains the required channels for multiplexing."""
@@ -446,7 +467,9 @@ class SearchStep:
                 f"to library_multiplexing.multiplex_mapping and recreate the library. "
             )
 
-    def _get_run_data(self) -> Generator[tuple[str, str, SpecLibFlat]]:
+    def _get_run_data(
+        self,
+    ) -> Generator[tuple[str, str, SpecLibFlat | RustSpectralLibrary]]:
         """Generator for raw data and spectral library."""
         # iterate over raw files and yield raw data and spectral library
         for raw_location in self.raw_path_list:
@@ -628,16 +651,14 @@ class SearchStep:
                     workflow.reporter.__exit__(None, None, None)
                 del workflow
 
-        try:
-            # the library before decoys and flattening, kept in memory when the MBR library is to be built
-            base_spec_lib = getattr(self, "_base_spectral_library", None)
+        # the loop variable keeps the library alive, `_build_search_output` releases it
+        speclib = None
 
-            output = SearchPlanOutput(self.config, self.output_folder)
-            output.build(
-                workflow_folder_list,
-                base_spec_lib,
-                self.spectral_library.precursor_df,
-            )
+        try:
+            if self.config["search_output"]["enabled"]:
+                self._build_search_output(workflow_folder_list)
+            else:
+                logger.info("Skipping the search output")
 
         except Exception as e:
             _log_exception_event(e)
@@ -651,8 +672,75 @@ class SearchStep:
 
         return raw_files_with_errors
 
+    def _build_search_output(self, workflow_folder_list: list[str]) -> None:
+        """Combine the per-run results of all raw files into the search output.
+
+        The output does not search the library again. The library is released before the output is built, so that it
+        is not in memory together with the base library and the quantification tables.
+        """
+        library_precursor_df = self._library_precursor_df()
+        annotation_count_df = self._annotation_count_df()
+        self.spectral_library = None
+        release_memory()
+
+        output = SearchPlanOutput(self.config, self.output_folder)
+        output.build(
+            workflow_folder_list,
+            # the output loads the library only for the MBR library, and releases it before the quantification
+            self._load_base_spec_lib
+            if self.config["general"]["save_mbr_library"]
+            else None,
+            library_precursor_df,
+            annotation_count_df,
+        )
+
+    def _load_base_spec_lib(self) -> SpecLibBase:
+        """Load the base library that `load_library` saved before it added the decoys."""
+        # TODO: find a way to avoid loading the library again from disk
+        base_spec_lib = SpecLibBase()
+        base_spec_lib.load_hdf(
+            os.path.join(self.output_folder, SPECLIB_FILE_NAME),
+            load_mod_seq=True,
+        )
+        return base_spec_lib
+
+    def _library_precursor_df(self) -> pd.DataFrame | None:
+        """Return the library precursors with at least the columns that `SearchPlanOutput.build` uses.
+
+        `SearchPlanOutput.build` uses the table only if it has the column `pg_qval`. For a Rust library without
+        `pg_qval`, the result is None.
+        """
+        if isinstance(self.spectral_library, RustSpectralLibrary):
+            if "pg_qval" not in self.spectral_library.columns:
+                return None
+            return self.spectral_library.get_precursor_df(
+                columns=["proteins", "decoy", "pg_qval"]
+            )
+        return self.spectral_library.precursor_df
+
+    def _annotation_count_df(self) -> pd.DataFrame | None:
+        """Count the library peptides of each protein annotation for the protein FDR.
+
+        An MBR library has protein q-values, so there is no protein FDR and the result is None.
+        """
+        group_level = self.config["fdr"]["group_level"]
+        if isinstance(self.spectral_library, RustSpectralLibrary):
+            if "pg_qval" in self.spectral_library.columns:
+                return None
+            precursor_df = self.spectral_library.get_precursor_df(
+                columns=["decoy", "sequence", group_level]
+            )
+        else:
+            precursor_df = self.spectral_library.precursor_df
+            if "pg_qval" in precursor_df.columns:
+                return None
+        return count_library_peptides_per_annotation(precursor_df, group_level)
+
     def _process_raw_file(
-        self, workflow: PeptideCentricWorkflow, dia_path: str, speclib: SpecLibFlat
+        self,
+        workflow: PeptideCentricWorkflow,
+        dia_path: str,
+        speclib: SpecLibFlat | RustSpectralLibrary,
     ) -> None:
         """Process a single raw file, storing the results on disk."""
         workflow.timing_manager.set_start_time("total")
@@ -779,6 +867,18 @@ class SearchStep:
             )
 
         general_config = self._config[ConfigKeys.GENERAL]
+
+        if not self._config["search_output"]["enabled"] and (
+            general_config["transfer_step_enabled"]
+            or general_config["mbr_step_enabled"]
+        ):
+            raise ConfigError(
+                "search_output.enabled",
+                "False",
+                "final",
+                "Multistep search needs the search output of each step.",
+            )
+
         reuse_quant_from = general_config[ConfigKeys.GENERAL.REUSE_QUANT_FROM]
 
         # silently ignoring the directories would lead to re-searching all raw files

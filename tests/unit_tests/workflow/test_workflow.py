@@ -11,7 +11,7 @@ from alphadia_search_rs import OptimizationContext
 
 import alphadia
 from alphadia.calibration.estimator import CalibrationEstimator
-from alphadia.constants.keys import FeatureTransform, SearchTolerance
+from alphadia.constants.keys import SearchTolerance
 from alphadia.fdr.classifiers import BinaryClassifierLegacyNewBatching
 from alphadia.workflow.managers.base import BaseManager
 from alphadia.workflow.managers.calibration_manager import (
@@ -22,7 +22,6 @@ from alphadia.workflow.managers.optimization_manager import (
     OptimizationManager,
     rt_tolerance_in_seconds,
 )
-from alphadia.workflow.peptidecentric.peptidecentric import _get_classifier_base
 
 
 def test_base_manager():
@@ -267,6 +266,18 @@ def test_optimization_manager_optimization_context_is_a_snapshot():
     assert optimization_manager.get_optimization_context().ms2_error == 3.0
 
 
+def test_optimization_manager_gets_its_high_confidence_precursors_from_a_calibration():
+    # Given: an optimization manager with the test configuration, which has no high-confidence precursors
+    optimization_manager = OptimizationManager(TEST_OPTIMIZATION_CONFIG)
+    assert len(optimization_manager.high_confidence_precursor_idx) == 0
+
+    # When: a calibration gives its identified precursors as high-confidence precursors
+    optimization_manager.update(high_confidence_precursor_idx=np.array([7, 11]))
+
+    # Then: the manager holds them
+    assert list(optimization_manager.high_confidence_precursor_idx) == [7, 11]
+
+
 def test_optimization_manager_rt_proportion():
     TEST_OPTIMIZATION_CONFIG_PROPORTION = deepcopy(TEST_OPTIMIZATION_CONFIG)
     TEST_OPTIMIZATION_CONFIG_PROPORTION["search_initial"]["rt_tolerance"] = 0.5
@@ -353,40 +364,36 @@ def _create_fdr_manager() -> FDRManager:
     return FDRManager(
         feature_columns=FDR_TEST_FEATURES,
         classifier_base=FDR_TEST_BASE_CLASSIFIER,
-        config={
-            "search": {"compete_for_fragments": False},
-            "fdr": {
-                "fragment_competition_rt_tolerance": "fwhm",
-                "classifier_cross_fit_folds": 0,
-                "classifier_ensemble_size": 1,
-                "classifier_fit_workers": 1,
-                "save_classifier_table": False,
-            },
-        },
-        dia_cycle=None,
+        config={"search": {"compete_for_fragments": False}},
+        dia_data=None,
     )
 
 
-@patch("alphadia.workflow.managers.fdr_manager.fdr.perform_fdr")
-def test_fdr_manager_fit_predict_leaves_out_excluded_columns(perform_fdr):
+@patch("alphadia.workflow.managers.fdr_manager.fdr.perform_cross_fit_fdr")
+def test_fdr_manager_cross_fit_predict_leaves_out_excluded_columns(
+    perform_cross_fit_fdr,
+):
     """Test that the classifier does not see the excluded feature columns."""
     # Given: an FDR manager for two feature columns
     fdr_manager = _create_fdr_manager()
 
     # When: the manager fits without feature_b
-    fdr_manager.fit_predict(
+    fdr_manager.cross_fit_predict(
         fdr_testdata(FDR_TEST_FEATURES),
-        decoy_strategy="precursor",
+        n_folds=1,
         competitive=False,
+        fragment_provider=MagicMock(),
         excluded_columns=["feature_b"],
     )
 
     # Then: the classifier uses feature_a only
-    assert perform_fdr.call_args.args[1] == ["feature_a"]
+    assert perform_cross_fit_fdr.call_args.args[1] == ["feature_a"]
 
 
-@patch("alphadia.workflow.managers.fdr_manager.fdr.perform_fdr")
-def test_fdr_manager_continues_one_classifier_per_feature_columns(perform_fdr):
+@patch("alphadia.workflow.managers.fdr_manager.fdr.perform_cross_fit_fdr")
+def test_fdr_manager_continues_one_classifier_per_feature_columns(
+    perform_cross_fit_fdr,
+):
     """Test that fits on the same feature columns train one classifier further, and fits on other feature columns
     start from a copy of the base classifier."""
     # Given: an FDR manager for two feature columns
@@ -395,24 +402,19 @@ def test_fdr_manager_continues_one_classifier_per_feature_columns(perform_fdr):
 
     # When: the manager fits twice on both columns and once without feature_b
     for excluded_columns in [(), (), ("feature_b",)]:
-        fdr_manager.fit_predict(
+        fdr_manager.cross_fit_predict(
             features_df,
-            decoy_strategy="precursor",
+            n_folds=1,
             competitive=False,
+            fragment_provider=MagicMock(),
             excluded_columns=excluded_columns,
         )
 
     # Then: the two fits on both columns share a classifier, the third has its own copy of the base classifier
-    first, second, third = (call.args[0] for call in perform_fdr.call_args_list)
+    first, second, third = (
+        call.args[0] for call in perform_cross_fit_fdr.call_args_list
+    )
     assert first is second
     assert third is not first
     assert third is not FDR_TEST_BASE_CLASSIFIER
     assert first is not FDR_TEST_BASE_CLASSIFIER
-
-
-def test_get_classifier_base_passes_feature_transform():
-    # When: the base classifier is created with the quantile feature transform
-    classifier = _get_classifier_base(feature_transform=FeatureTransform.QUANTILE)
-
-    # Then: the classifier applies the transform
-    assert classifier.feature_transform == FeatureTransform.QUANTILE

@@ -2,7 +2,7 @@ import logging
 import os
 from collections.abc import Callable, Collection
 from copy import deepcopy
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
@@ -10,8 +10,13 @@ import xxhash
 
 from alphadia.fdr import fdr
 from alphadia.fdr.classifiers import Classifier
+from alphadia.fdr.rust_classifier import RustMLPClassifier
+from alphadia.fragcomp.q1_distance import Q1DistanceCompetition
 from alphadia.workflow.config import Config
 from alphadia.workflow.managers.base import BaseManager
+
+if TYPE_CHECKING:
+    from alphadia_search_rs import DIAData as DiaDataRust
 
 logger = logging.getLogger()
 
@@ -53,9 +58,9 @@ class FDRManager(BaseManager):
     def __init__(
         self,
         feature_columns: list,
-        classifier_base: Classifier,
+        classifier_base: Classifier | RustMLPClassifier,
         config: Config,
-        dia_cycle: None | np.ndarray = None,
+        dia_data: "DiaDataRust | None" = None,
         random_state: int | None = None,
         fragment_competition_q1_distance: float | None = None,
         **kwargs,
@@ -74,35 +79,33 @@ class FDRManager(BaseManager):
             Base classifier object to use for the FDR estimation
         config: Config
             The workflow configuration object
-        dia_cycle: None | np.ndarray
-            DIA cycle information, if applicable. If None, no DIA cycle information is used.
+        dia_data: DiaDataRust | None
+            The DIA data of the run, for fragment competition. If None, there is no fragment competition.
         random_state: int, optional
             Random state for reproducibility.
         fragment_competition_q1_distance: float, optional
-            Largest precursor m/z distance in Th at which two PSMs compete for fragments. If None, the PSMs of one
-            isolation window compete.
+            Largest precursor m/z distance in Th at which two PSMs compete for fragments (overlapping isolation
+            windows, Sciex ZT Scan). If None, the PSMs of one window group compete.
         """
         super().__init__(load_from_file=False, **kwargs)
 
         self.feature_columns = feature_columns
         self.classifier_base = classifier_base
 
-        self._classifiers: dict[str, Classifier] = {}
+        self._classifiers: dict[str, Classifier | RustMLPClassifier] = {}
 
         self._compete_for_fragments = config["search"]["compete_for_fragments"]
-        self._fragment_competition = fdr.FragmentCompetitionSettings(
-            rt_tolerance=config["fdr"]["fragment_competition_rt_tolerance"],
-            q1_distance=fragment_competition_q1_distance,
-        )
-        self._cross_fit_folds = config["fdr"]["classifier_cross_fit_folds"]
-        self._ensemble_size = config["fdr"]["classifier_ensemble_size"]
-        # 0 = as many as the threads of the search allow at two threads per fit
-        self._fit_workers = config["fdr"]["classifier_fit_workers"] or max(
-            1, config["general"]["thread_count"] // 2
+        self._q1_distance_competition = (
+            None
+            if fragment_competition_q1_distance is None
+            else Q1DistanceCompetition(
+                q1_distance=fragment_competition_q1_distance,
+                rt_tolerance=config["fdr"]["fragment_competition_rt_tolerance"],
+            )
         )
         self._save_classifier_table = config["fdr"]["save_classifier_table"]
 
-        self._dia_cycle = dia_cycle
+        self._dia_data = dia_data
 
         self._np_rng = (
             None if random_state is None else np.random.default_rng(random_state)
@@ -115,12 +118,8 @@ class FDRManager(BaseManager):
         competitive: bool,
         df_fragments: pd.DataFrame | None = None,
         decoy_channel: int = -1,
-        fragment_provider: Callable[[pd.DataFrame], pd.DataFrame] | None = None,
-        excluded_columns: Collection[str] = (),
-        train_on_best_candidate: bool = False,
-        single_classifier: bool = False,
     ):
-        """Fit the classifier and perform FDR estimation.
+        """Fit the classifier of the Python backend and perform FDR estimation.
 
         Parameters
         ----------
@@ -134,23 +133,9 @@ class FDRManager(BaseManager):
             Dataframe containing the fragments to use for the classifier. If None, no fragments are used.
         decoy_channel: int
             Channel to use for decoy competition if decoy_strategy is "channel". Defaults to -1, which means no decoy channel is used.
-        fragment_provider: None | Callable[[pd.DataFrame], pd.DataFrame]
-            Returns the fragments of the PSMs it is given, for fragment competition when `df_fragments` is not
-            available up front. Only used with decoy_strategy "precursor".
-        excluded_columns: Collection[str]
-            Feature columns the classifier does not use in this call, although `features_df` carries them.
-        train_on_best_candidate: bool
-            Train the classifier only on the most target-like candidate of each precursor. Only used with
-            decoy_strategy "precursor".
-        single_classifier: bool
-            Fit one classifier without cross-fitting, whatever `fdr.classifier_cross_fit_folds` and
-            `fdr.classifier_ensemble_size` say. For the calibration rounds, which only need the confident precursors
-            to calibrate on and otherwise train every copy in every round. Only used with decoy_strategy "precursor".
         """
         available_columns = list(
-            set(features_df.columns)
-            .intersection(set(self.feature_columns))
-            .difference(excluded_columns)
+            set(features_df.columns).intersection(set(self.feature_columns))
         )
 
         self._check_valid_input(
@@ -173,9 +158,7 @@ class FDRManager(BaseManager):
         self.reporter.log_string(f"competitive: {competitive}")
 
         classifier = self._classifier(available_columns)
-        random_state = (
-            None if self._np_rng is None else self._np_rng.integers(0, 1_000_000)
-        )
+        random_state = self._next_random_state()
 
         if decoy_strategy == "precursor":
             decoy = features_df["decoy"].to_numpy()
@@ -193,23 +176,9 @@ class FDRManager(BaseManager):
                 group_channels=True,
                 # TODO move this logic to perform_fdr():
                 df_fragments=df_fragments if self._compete_for_fragments else None,
-                fragment_provider=fragment_provider
-                if self._compete_for_fragments
-                else None,
-                dia_cycle=self._dia_cycle,
-                train_on_best_candidate=train_on_best_candidate,
+                dia_data=self._dia_data,
                 figure_path=self.figure_path,
                 random_state=random_state,
-                fragment_competition=self._fragment_competition,
-                cross_fit_folds=0 if single_classifier else self._cross_fit_folds,
-                ensemble_size=1 if single_classifier else self._ensemble_size,
-                fit_workers=self._fit_workers,
-                # next to the figures folder of the raw file; the last call (the final scoring) is the one that stays
-                classifier_table_path=os.path.join(
-                    os.path.dirname(self.figure_path), "classifier_table.parquet"
-                )
-                if self._save_classifier_table and self.figure_path
-                else None,
             )
 
         elif decoy_strategy == "precursor_channel_wise":
@@ -231,11 +200,9 @@ class FDRManager(BaseManager):
                         df_fragments=df_fragments
                         if self._compete_for_fragments
                         else None,
-                        dia_cycle=self._dia_cycle,
+                        dia_data=self._dia_data,
                         figure_path=self.figure_path,
                         random_state=random_state,
-                        fragment_competition=self._fragment_competition,
-                        cross_fit_folds=self._cross_fit_folds,
                     )
                 )
             psm_df = pd.concat(psm_df_list)
@@ -265,6 +232,69 @@ class FDRManager(BaseManager):
             raise ValueError(f"Invalid decoy_strategy: {decoy_strategy}")
 
         return psm_df
+
+    def cross_fit_predict(  # noqa: PLR0913 # too many arguments
+        self,
+        features_df: pd.DataFrame,
+        *,
+        n_folds: int,
+        competitive: bool,
+        fragment_provider: Callable[[pd.DataFrame], pd.DataFrame],
+        excluded_columns: Collection[str] = (),
+        train_on_best_candidate: bool = False,
+    ) -> pd.DataFrame:
+        """Cross-fit the classifier of the Rust backend and perform FDR estimation, see `fdr.perform_cross_fit_fdr`.
+
+        Parameters
+        ----------
+        features_df: pd.DataFrame
+            The scored targets and decoys.
+        n_folds: int
+            The number of cross-fit folds. All fits on the same feature columns need the same number.
+        competitive: bool
+            Whether competitive scoring should be used.
+        fragment_provider: Callable[[pd.DataFrame], pd.DataFrame]
+            Returns the fragments of the PSMs it is given, for fragment competition.
+        excluded_columns: Collection[str]
+            Feature columns the classifier does not use in this call, although `features_df` carries them.
+        train_on_best_candidate: bool
+            Train the classifier only on the most target-like candidate of each precursor.
+        """
+        available_columns = list(
+            set(features_df.columns)
+            .intersection(set(self.feature_columns))
+            .difference(excluded_columns)
+        )
+        self._check_valid_input(available_columns, -1, "precursor", features_df)
+        self.reporter.log_string(
+            f"performing precursor FDR with {len(available_columns)} features"
+        )
+        self.reporter.log_string(f"competitive: {competitive}")
+
+        return fdr.perform_cross_fit_fdr(
+            self._classifier(available_columns),
+            available_columns,
+            features_df,
+            n_folds=n_folds,
+            competitive=competitive,
+            train_on_best_candidate=train_on_best_candidate,
+            fragment_provider=fragment_provider
+            if self._compete_for_fragments
+            else None,
+            dia_data=self._dia_data,
+            figure_path=self.figure_path,
+            random_state=self._next_random_state(),
+            q1_distance_competition=self._q1_distance_competition,
+            # next to the figures folder of the raw file; the last call (the final scoring) is the one that stays
+            classifier_table_path=os.path.join(
+                os.path.dirname(self.figure_path), "classifier_table.parquet"
+            )
+            if self._save_classifier_table and self.figure_path
+            else None,
+        )
+
+    def _next_random_state(self) -> int | None:
+        return None if self._np_rng is None else self._np_rng.integers(0, 1_000_000)
 
     def _check_valid_input(
         self,
@@ -302,7 +332,9 @@ class FDRManager(BaseManager):
         ):
             raise ValueError(f"decoy_channel {decoy_channel} not found in features_df")
 
-    def _classifier(self, available_columns: list[str]) -> Classifier:
+    def _classifier(
+        self, available_columns: list[str]
+    ) -> Classifier | RustMLPClassifier:
         """Return the classifier of these feature columns, which a fit trains further in place.
 
         The first fit on a set of feature columns starts from a copy of `classifier_base`.
