@@ -98,8 +98,10 @@ class WorkflowBase(ABC):
         # it (ZT Scan, ztscan.quant_rt_fwhm_factor). None = search.quant_rt_fwhm_factor.
         self._quant_rt_fwhm_factor: float | None = None
         # whether the fragment correlations of the scoring are taken on XICs smoothed with the elution peak width
-        # (search.score_smoothing; "auto" = for raw data sampled much faster than a peak elutes, i.e. ZT Scan)
-        self._score_smoothing: bool = config["search"]["score_smoothing"] is True
+        # (search.score_smoothing)
+        self._score_smoothing: bool = (
+            config.get("search", {}).get("score_smoothing", False) is True
+        )
         self._spectral_library: SpecLibFlat | None = None
         self._calibration_manager: CalibrationManager | None = None
         self._optimization_manager: OptimizationManager | None = None

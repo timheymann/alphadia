@@ -78,7 +78,7 @@ class QuantRanges:
     ----------
     tolerance_ppm
         m/z window (+- ppm) of the fragment quantification, derived from the peak width measured on the raw file.
-        None: the fixed tolerance of the backend's data type.
+        None: `search.quant_tolerance_factor` x the MS2 tolerance of the search.
     isolation_margin
         m/z by which every isolation window is widened on each side (scanning quadrupole data,
         `ztscan.quant_q1_fwhm_factor`). 0: the windows of the search.
@@ -296,25 +296,33 @@ class RustExtractionHandler(ExtractionHandler):
         if top_k_fragments is not None:
             quant_params.update({"top_k_fragments": top_k_fragments})
         quant_params.update({"fragment_isotopes": fragment_isotopes})
+        quant_params.update(
+            {
+                "tolerance_ppm": QUANT_MS2_TOLERANCE_MOBILITY
+                if self._dia_data.has_mobility
+                else QUANT_MS2_TOLERANCE
+            }
+        )
+        # Fragment intensity = the trace around the apex minus its off-peak level, read within a window as wide as
+        # the peak (SCIEX_8600.md, 3.9): from the peak width measured on the file, or, for a file without that
+        # measurement, a multiple of the MS2 tolerance of the search. The observed m/z, the mass error and the
+        # correlation keep `tolerance_ppm`. A backend without these parameters ignores them.
         ranges = self._quant_ranges
-        if ranges.tolerance_ppm is not None:
-            # a window as wide as the peak, from the peak width measured on the file
-            tolerance_ppm = ranges.tolerance_ppm
-        elif self._dia_data.has_mobility:
-            tolerance_ppm = QUANT_MS2_TOLERANCE_MOBILITY
-        else:
-            tolerance_ppm = QUANT_MS2_TOLERANCE
-        quant_params.update({"tolerance_ppm": tolerance_ppm})
+        search_config = self._config["search"]
+        quant_params.update(
+            {
+                "background_subtraction": search_config["quant_background_subtraction"],
+                "intensity_tolerance_ppm": ranges.tolerance_ppm
+                if ranges.tolerance_ppm is not None
+                else search_config["quant_tolerance_factor"]
+                * self._optimization_context.ms2_error,
+            }
+        )
         # The ranges below apply to the reported precursors only (the call after the final FDR): the quantification
         # for fragment competition keeps the ranges of the search, so the identifications cannot depend on them.
-        # A backend without these parameters ignores them.
-        search_config = self._config["search"]
         if precursor_fdr_df is not None:
             quant_params.update(
                 {
-                    "background_subtraction": search_config[
-                        "quant_background_subtraction"
-                    ],
                     "isolation_margin": ranges.isolation_margin,
                     "isolation_flank": ranges.isolation_flank,
                 }
