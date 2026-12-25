@@ -398,7 +398,7 @@ class SearchStep:
             )
             spectral_library = multiplexing(spectral_library)
 
-        if general_config["save_library"]:
+        if general_config["save_library"] or general_config["save_mbr_library"]:
             library_path = os.path.join(self.output_folder, SPECLIB_FILE_NAME)
             logger.info(f"Saving library to {library_path}")
             spectral_library.save_hdf(library_path)
