@@ -233,9 +233,10 @@ search:
   # in the run's folder (diagnostics; hundreds of MB per run)
   save_feature_table: false
   # the main search scores only the candidates down to this q-value of the selection score (in (0, 1]; fitted on the
-  # precursors the calibration identified). null = the built-in 0.95 (0.90 with optimized_peak_group_score). On
-  # sparse ZT Scan data (5 ng) the 0.95 cut removes 16% of the precursors the old code identifies before they are
-  # scored; a higher value scores more candidates at more memory and time.
+  # precursors the calibration identified). null = the built-in 0.95 (0.90 with optimized_peak_group_score); 1.0 scores
+  # every candidate. On sparse ZT Scan data the cut costs identifications: 5 ng HEK, four runs, 0.95 -> 1.0 gave
+  # 47,410 -> 54,201 precursors and 3,994 -> 4,180 protein groups at 1% (paired entrapment held at 0.25 and 250 ng),
+  # for a first pass of 8.8 min / 60 GB instead of 3.2 min / 29 GB. No effect at 250 ng.
   candidate_selection_max_q_value: null
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
