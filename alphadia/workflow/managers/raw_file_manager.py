@@ -15,7 +15,9 @@ from alphadia.raw_data.alpharaw_wrapper import (
     AlphaRawBase,
     MzML,
     Sciex,
+    SciexApi,
     Thermo,
+    is_sciex_api_hdf,
 )
 from alphadia.raw_data.bruker import TimsTOFTranspose
 from alphadia.raw_data.bruker_hdf import ALPHATIMS_HDF_GROUP, HDF_FILE_EXTENSION
@@ -114,6 +116,9 @@ class RawFileManager(BaseManager):
                         config_ztscan.get("instrument")
                     ),
                 )
+            elif is_sciex_api_hdf(dia_data_path):
+                raw_data_type = "sciex_api"
+                dia_data = SciexApi(dia_data_path, keep_ms1=keep_ms1)
             else:
                 raw_data_type = "alpharaw"
                 dia_data = AlphaRawBase(dia_data_path, keep_ms1=keep_ms1)

@@ -140,6 +140,34 @@ class AlphaRawBase(AlphaRaw, MSData_Base):
         self._preprocess_raw_data()
 
 
+def is_sciex_api_hdf(hdf_path: str) -> bool:
+    """Return whether an HDF file holds a Sciex run that is not ZT Scan, exported through the Sciex data access API.
+
+    False with an alpharaw version without the `alpharaw.sciex_ztscan.dia` module.
+    """
+    try:
+        from alpharaw.sciex_ztscan.dia import is_vendor_api_hdf
+    except ImportError:
+        return False
+    return is_vendor_api_hdf(hdf_path)
+
+
+class SciexApi(AlphaRaw):
+    """Conventional Sciex DIA exported through the Sciex data access API: every profile sample, intensity in cps.
+
+    The same route as ZT Scan (`SciexZTScan`), without the de-summing. Unlike `Sciex`, which reads the .wiff with
+    alpharaw's own reader and keeps the 2,000 strongest peaks of a spectrum, nothing is removed.
+    """
+
+    def __init__(self, raw_file_path: str, keep_ms1: bool = True):
+        from alpharaw.sciex_ztscan.dia import read_vendor_api_hdf
+
+        super().__init__(centroided=False, keep_ms1=keep_ms1)
+        self.raw_file_path = raw_file_path
+        self.spectrum_df, self.peak_df = read_vendor_api_hdf(raw_file_path)
+        self._preprocess_raw_data()
+
+
 class MzML(AlphaRaw, MzMLReader):
     """Class holding pre-processed MzML raw data."""
 
