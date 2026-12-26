@@ -113,16 +113,26 @@ class RustPeptideCentricWorkflow(PeptideCentricWorkflow):
         """Keep the library values in the spectral library. Each extraction handler applies the current calibration to its library."""
 
     def _final_feature_set(self) -> FeatureSet:
-        """The feature set of the final round: with the per-fragment block if `search.per_fragment_features` is set."""
-        if not getattr(self, "_per_fragment_features", False):
-            return FeatureSet.Full
-        if not hasattr(FeatureSet, "FullPerFragment"):
-            self.reporter.log_string(
-                "search.per_fragment_features is set but the backend has no per-fragment feature block",
-                verbosity="warning",
-            )
-            return FeatureSet.Full
-        return FeatureSet.FullPerFragment
+        """The feature set of the final round: `Full`, with the per-fragment block if `search.per_fragment_features`
+        is set and with the Q1 profile block if `search.q1_features` is set. An option whose block the backend does
+        not have is ignored with a warning."""
+        wanted = {
+            "PerFragment": getattr(self, "_per_fragment_features", False),
+            "Q1": getattr(self, "_q1_features", False),
+        }
+        option = {"PerFragment": "per_fragment_features", "Q1": "q1_features"}
+        name = "Full"
+        for block, is_wanted in wanted.items():
+            if not is_wanted:
+                continue
+            if hasattr(FeatureSet, name + block):
+                name += block
+            else:
+                self.reporter.log_string(
+                    f"search.{option[block]} is set but the backend has no FeatureSet.{name + block}: ignored",
+                    verbosity="warning",
+                )
+        return getattr(FeatureSet, name)
 
     def _classifier_feature_columns(self) -> list[str]:
         return get_feature_names(self._final_feature_set())

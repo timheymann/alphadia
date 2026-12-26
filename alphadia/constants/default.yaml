@@ -222,6 +222,12 @@ search:
   # each of the 12 strongest library fragments (FeatureSet.FullPerFragment of the backend; ignored with a warning if
   # the backend does not have it)
   per_fragment_features: false
+  # classifier inputs from the Q1 dimension in the final round, for data with overlapping isolation windows (scanning
+  # quadrupole, SCIEX ZT Scan): fragment intensity in the windows that transmit the precursor against the windows one
+  # window width below and above, and the balance of the lower and upper half, summed and for each of the 12
+  # strongest library fragments (FeatureSet.FullQ1 / FullPerFragmentQ1 of the backend; ignored with a warning if the
+  # backend does not have it). Costs about three more XIC extractions per candidate.
+  q1_features: false
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")
