@@ -241,6 +241,28 @@ class RustExtractionHandler(ExtractionHandler):
                     "the backend takes no measured Q1 transmission: the Q1 profile inputs use its assumed shape",
                     verbosity="warning",
                 )
+        if (
+            self._config["search"].get("window_comparison_q1", False)
+            and self._q1_transmission is not None
+            and _is_final(feature_set)
+        ):
+            # scanning quadrupole: precursors closer than half the transmission width share most of their windows,
+            # so the window-share and scan-context inputs compare a candidate with all of them
+            _, step, values = self._q1_transmission
+            radius = 0.5 * step * sum(value >= 0.5 for value in values)  # noqa: PLR2004
+            if not hasattr(scoring_params, "window_comparison_mz_radius"):
+                self._reporter.log_string(
+                    "search.window_comparison_q1: the backend has no window_comparison_mz_radius, candidates are "
+                    "compared within one Q1 step",
+                    verbosity="warning",
+                )
+            elif radius > 0:
+                scoring_params.update({"window_comparison_mz_radius": radius})
+                self._reporter.log_string(
+                    f"window-share and scan-context inputs compare candidates within {radius:.2f} Th of precursor "
+                    f"m/z (half the Q1 transmission width of this file) instead of within one Q1 step",
+                    verbosity="progress",
+                )
         if self._config["search"].get("context_window_fwhm", False) and _is_final(
             feature_set
         ):

@@ -248,6 +248,12 @@ search:
   # peaks of about 2.5 cycles). true: 1.2 x and 4 x the elution FWHM of this file, so a file whose peaks are wider in
   # cycles (ZT Scan 6.4 min: 3.4 cycles) does not count the peptide's own signal as chance. Test option.
   context_window_fwhm: false
+  # scanning quadrupole (ZT Scan): the window-share and scan-context inputs compare a candidate with the candidates
+  # of "the same isolation window". Upstream takes the precursors that fall into exactly the same set of windows,
+  # which here is one Q1 step (about 0.5 Th) although a step transmits about 2.5 Th. true: all candidates within half
+  # the transmission width measured on the file. Needs search.q1_features (the measured transmission) and a backend
+  # with ScoringParameters.window_comparison_mz_radius. Test option.
+  window_comparison_q1: false
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")
