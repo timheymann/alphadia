@@ -241,6 +241,23 @@ class RustExtractionHandler(ExtractionHandler):
                     "the backend takes no measured Q1 transmission: the Q1 profile inputs use its assumed shape",
                     verbosity="warning",
                 )
+        if self._config["search"].get("mass_profile_pooling", False) and _is_final(
+            feature_set
+        ):
+            # profile data: the mass-accuracy block reads a fragment over the elution peak, not the apex scan alone
+            fwhm_rt = float(self._optimization_context.fwhm_rt)
+            if not hasattr(scoring_params, "mass_pool_fwhm_rt"):
+                self._reporter.log_string(
+                    "search.mass_profile_pooling is set but the backend cannot pool the mass-accuracy block",
+                    verbosity="warning",
+                )
+            elif np.isfinite(fwhm_rt) and fwhm_rt > 0:
+                scoring_params.update({"mass_pool_fwhm_rt": fwhm_rt})
+                self._reporter.log_string(
+                    f"mass-accuracy inputs pooled over the cycles within half the elution FWHM ({fwhm_rt:.2f} s) "
+                    "of the apex, chance level counted beside the tolerance window",
+                    verbosity="progress",
+                )
         if self._score_smoothing:
             # the kernel is the elution peak width of this file from the calibration (seconds)
             fwhm_rt = float(self._optimization_context.fwhm_rt)

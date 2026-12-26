@@ -238,6 +238,11 @@ search:
   # 47,410 -> 54,201 precursors and 3,994 -> 4,180 protein groups at 1% (paired entrapment held at 0.25 and 250 ng),
   # for a first pass of 8.8 min / 60 GB instead of 3.2 min / 29 GB. No effect at 250 ng.
   candidate_selection_max_q_value: null
+  # profile data (ZT Scan): the mass-accuracy inputs of the final classifier read each fragment over the cycles
+  # within half the elution FWHM of the apex (intensity-weighted m/z of all of them) instead of the apex scan alone,
+  # and count the chance level only from samples beside the tolerance window (the samples inside it are the
+  # fragment's own TOF peak). Needs a backend with ScoringParameters.mass_pool_fwhm_rt. Test option.
+  mass_profile_pooling: false
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")
