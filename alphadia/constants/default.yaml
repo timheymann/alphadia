@@ -243,6 +243,11 @@ search:
   # and count the chance level only from samples beside the tolerance window (the samples inside it are the
   # fragment's own TOF peak). Needs a backend with ScoringParameters.mass_pool_fwhm_rt. Test option.
   mass_profile_pooling: false
+  # the detection and apex-coincidence inputs of the final classifier compare the apex with flank cycles (the chance
+  # level of each fragment). false: flank = 3 or more cycles from the apex, context 10 cycles on each side (made for
+  # peaks of about 2.5 cycles). true: 1.2 x and 4 x the elution FWHM of this file, so a file whose peaks are wider in
+  # cycles (ZT Scan 6.4 min: 3.4 cycles) does not count the peptide's own signal as chance. Test option.
+  context_window_fwhm: false
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")

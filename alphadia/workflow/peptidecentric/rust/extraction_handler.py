@@ -241,6 +241,19 @@ class RustExtractionHandler(ExtractionHandler):
                     "the backend takes no measured Q1 transmission: the Q1 profile inputs use its assumed shape",
                     verbosity="warning",
                 )
+        if self._config["search"].get("context_window_fwhm", False) and _is_final(
+            feature_set
+        ):
+            # the detection and apex-coincidence blocks take their flank cycles (the chance level of a fragment) at a
+            # distance in elution widths of this file instead of a fixed 3 cycles
+            fwhm_rt = float(self._optimization_context.fwhm_rt)
+            if np.isfinite(fwhm_rt) and fwhm_rt > 0:
+                scoring_params.update({"fwhm_rt": fwhm_rt})
+                self._reporter.log_string(
+                    f"flank cycles of the detection and apex-coincidence inputs from the elution FWHM of this file "
+                    f"({fwhm_rt:.2f} s): 1.2 x FWHM from the apex, context window 4 x FWHM on each side",
+                    verbosity="progress",
+                )
         if self._config["search"].get("mass_profile_pooling", False) and _is_final(
             feature_set
         ):
