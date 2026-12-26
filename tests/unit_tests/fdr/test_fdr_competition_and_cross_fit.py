@@ -94,7 +94,7 @@ def test_competition_by_q1_distance_uses_the_measured_tolerances():
     with patch.object(
         q1_distance,
         "compete_for_fragments_by_q1_distance",
-        side_effect=lambda psm_df, *_: psm_df,
+        side_effect=lambda psm_df, *_, **__: psm_df,
     ) as mock_compete_q1:
         Q1DistanceCompetition(q1_distance=1.2).compete(psm_df, frag_df, None)
 

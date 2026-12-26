@@ -364,6 +364,15 @@ ztscan:
   # fdr.fragment_competition_rt_tolerance and with the fragment m/z tolerance measured on the file (2.5 sigma_IQR of
   # the fragment mass errors). Replaces "same isolation window", which is arbitrary when the windows overlap.
   fragment_competition_q1_steps: 2
+  # test option: reach of the fragment competition as a multiple of the measured Q1 transmission width (median
+  # isolation width of the MS2 spectra) instead of fragment_competition_q1_steps. 1.0 = every precursor whose
+  # transmission range overlaps the better one's at half maximum. null = use the steps.
+  fragment_competition_q1_fwhm: null
+  # test option, needs search.q1_features: a worse PSM that shares fragments with a better one keeps them if its Q1
+  # profile lies at its own precursor m/z (q1iso_shift_llr above minus this value, in nats) and its precursor is at
+  # least one Q1 step from the better one. Two co-eluting precursors that the quadrupole separates are then both
+  # kept. null = every worse PSM that shares fragments is removed.
+  fragment_competition_q1_separation_llr: null
   # classifier inputs from the MS1 survey spectra, in the final scoring of each step: the signal at the precursor's
   # M, M+1 and M+2 around the apex, the chance level halfway between M and M+1, and the isotope ratio against the
   # library (alphadia/raw_data/ztscan_ms1.py). The search itself stays on MS2. Off: in two-pass searches it gave

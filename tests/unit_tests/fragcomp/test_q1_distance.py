@@ -111,3 +111,83 @@ def test_row_order_is_preserved_and_input_is_not_modified():
     # Then: all are kept, in input order
     assert result_df["precursor_idx"].tolist() == [0, 1, 2]
     assert list(psm_df.columns) == columns_before
+
+
+def test_psm_that_q1_places_at_its_own_precursor_keeps_its_fragments():
+    """Test that a worse PSM is kept only if its Q1 profile lies at its own precursor m/z, one Q1 step or more away."""
+    # Given: the best PSM at 500.0 m/z and three worse PSMs that share its fragments and co-elute. PSM 1 has its
+    # fragment signal at its own precursor m/z along Q1, PSM 2 has it elsewhere (it reads the ions of PSM 0), and
+    # PSM 3 has it at its own precursor m/z but is closer to PSM 0 than one Q1 step.
+    psm_df, frag_df = _gen_dfs(
+        precursor_mz=[500.0, 501.0, 501.1, 500.2],
+        rt=[100.0, 100.0, 100.0, 100.0],
+        proba=[0.01, 0.2, 0.3, 0.4],
+    )
+    psm_df["q1iso_shift_llr"] = [0.0, -0.5, -30.0, 0.0]
+
+    # When: they compete with the Q1 rule at 2 nats and a Q1 step of 0.46 Th
+    result_df = compete_for_fragments_by_q1_distance(
+        psm_df,
+        frag_df,
+        q1_distance=1.2,
+        rt_tol_seconds=3.0,
+        mass_tol_ppm=15.0,
+        q1_separation_llr=2.0,
+        q1_min_separation=0.46,
+    )
+
+    # Then: only PSM 1 is kept next to the best one
+    assert result_df["precursor_idx"].tolist() == [0, 1]
+
+
+def test_q1_rule_is_off_without_the_setting_or_the_column():
+    """Test that every worse PSM that shares fragments is removed without the setting or without the Q1 column."""
+    # Given: two co-eluting PSMs that share their fragments, the worse one at its own precursor m/z along Q1
+    psm_df, frag_df = _gen_dfs(
+        precursor_mz=[500.0, 501.0], rt=[100.0, 100.0], proba=[0.01, 0.2]
+    )
+    with_column_df = psm_df.assign(q1iso_shift_llr=[0.0, 0.0])
+
+    # When: they compete without the setting, and with the setting but without the column (a calibration round)
+    no_setting_df = compete_for_fragments_by_q1_distance(
+        with_column_df, frag_df, q1_distance=1.2, rt_tol_seconds=3.0, mass_tol_ppm=15.0
+    )
+    no_column_df = compete_for_fragments_by_q1_distance(
+        psm_df,
+        frag_df,
+        q1_distance=1.2,
+        rt_tol_seconds=3.0,
+        mass_tol_ppm=15.0,
+        q1_separation_llr=2.0,
+        q1_min_separation=0.46,
+    )
+
+    # Then: the worse PSM is removed in both
+    assert no_setting_df["precursor_idx"].tolist() == [0]
+    assert no_column_df["precursor_idx"].tolist() == [0]
+
+
+def test_psm_kept_by_q1_still_competes_with_worse_psms():
+    """Test that a PSM kept by the Q1 rule removes a worse PSM that shares its fragments and is not resolved."""
+    # Given: the best PSM at 500.0, a Q1-resolved PSM at 501.0 and a worse PSM at 502.0 that is not resolved. PSM 2
+    # is 2.0 Th from the best PSM, outside the Q1 distance, and 1.0 Th from PSM 1.
+    psm_df, frag_df = _gen_dfs(
+        precursor_mz=[500.0, 501.0, 502.0],
+        rt=[100.0, 100.0, 100.0],
+        proba=[0.01, 0.2, 0.3],
+    )
+    psm_df["q1iso_shift_llr"] = [0.0, 0.0, -30.0]
+
+    # When: they compete with the Q1 rule
+    result_df = compete_for_fragments_by_q1_distance(
+        psm_df,
+        frag_df,
+        q1_distance=1.2,
+        rt_tol_seconds=3.0,
+        mass_tol_ppm=15.0,
+        q1_separation_llr=2.0,
+        q1_min_separation=0.46,
+    )
+
+    # Then: PSM 1 is kept and removes PSM 2
+    assert result_df["precursor_idx"].tolist() == [0, 1]

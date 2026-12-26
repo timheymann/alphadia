@@ -82,6 +82,8 @@ class WorkflowBase(ABC):
         # Largest precursor m/z distance, in Th, at which two candidates compete for fragments. None = the candidates
         # of one isolation window compete. Set for raw data whose isolation windows overlap.
         self._fragment_competition_q1_distance: float | None = None
+        # Q1 step of the raw data in Th, the smallest precursor m/z distance the Q1 profiles of two candidates can show
+        self._fragment_competition_q1_step: float | None = None
         # Transmission of the quadrupole measured on the raw file, as (start, step, values) in Th around the window
         # centre, for the Q1 profile inputs of the scoring (search.q1_features). None = the backend's assumed shape.
         self._q1_transmission: tuple[float, float, list[float]] | None = None
@@ -264,9 +266,22 @@ class WorkflowBase(ABC):
                 )
         if (q1_steps := config_ztscan["fragment_competition_q1_steps"]) > 0:
             self._fragment_competition_q1_distance = q1_steps * dia_data.q1_step
+            self._fragment_competition_q1_step = float(dia_data.q1_step)
+            reach = f"{q1_steps:g} Q1 steps"
+            if fwhm_factor := config_ztscan.get("fragment_competition_q1_fwhm"):
+                # reach in transmission widths measured on this run: precursors closer than one width share ions
+                is_ms2 = (dia_data.spectrum_df["ms_level"] == 2).to_numpy()  # noqa: PLR2004
+                q1_fwhm = float(
+                    np.median(
+                        dia_data.spectrum_df["isolation_upper_mz"].to_numpy()[is_ms2]
+                        - dia_data.spectrum_df["isolation_lower_mz"].to_numpy()[is_ms2]
+                    )
+                )
+                self._fragment_competition_q1_distance = float(fwhm_factor) * q1_fwhm
+                reach = f"{fwhm_factor:g} x the Q1 FWHM of this file, {q1_fwhm:.2f} Th"
             self.reporter.log_string(
                 f"ZT Scan: fragment competition between precursors within {self._fragment_competition_q1_distance:.2f} Th "
-                f"({q1_steps:g} Q1 steps)",
+                f"({reach})",
                 verbosity="progress",
             )
         if self._figure_path is not None:

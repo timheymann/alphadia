@@ -30,6 +30,10 @@ COMPETITION_TOLERANCE_MAX_QVAL = 0.01
 # The fragment m/z tolerance is this factor times the robust standard deviation (IQR / 1.349) of the mass errors.
 COMPETITION_MASS_TOLERANCE_FACTOR = 2.5
 
+# Classifier input of the Q1 profile block (search.q1_features, final round) that says whether the fragment signal
+# of a PSM lies at its own precursor m/z along Q1, with the isotope- and background-aware transmission template.
+Q1_POSITION_LLR = "q1iso_shift_llr"
+
 # Number of fragment m/z two candidates need to have in common to compete, as in the Rust sweep.
 MIN_SHARED_FRAGMENTS = 3
 
@@ -46,12 +50,16 @@ def _sweep(  # noqa: PLR0913 # too many arguments
     rt_tol_seconds: float,
     mass_tol_ppm: float,
     min_shared_fragments: int,
+    q1_resolved: np.ndarray,
+    q1_min_separation: float,
 ) -> np.ndarray:
     """Return which candidates keep their fragments.
 
     The candidates are sorted by precursor m/z and `order` holds their indices, best first. Going through `order`, a
     candidate that is still valid removes every worse candidate within `q1_distance` and `rt_tol_seconds` that has at
-    least `min_shared_fragments` fragment m/z in common with it.
+    least `min_shared_fragments` fragment m/z in common with it. A worse candidate is not removed if its own fragment
+    signal lies at its own precursor m/z along Q1 (`q1_resolved`) and its precursor is at least `q1_min_separation`
+    from the better one: the two are then separate precursors that the quadrupole tells apart.
     """
     n = len(precursor_mz)
     valid = np.ones(n, np.bool_)
@@ -65,7 +73,16 @@ def _sweep(  # noqa: PLR0913 # too many arguments
         for direction in (-1, 1):
             j = i + direction
             while 0 <= j < n and abs(precursor_mz[j] - precursor_mz[i]) <= q1_distance:
-                if valid[j] and rank[j] > r and abs(rt[i] - rt[j]) < rt_tol_seconds:
+                separated = (
+                    q1_resolved[j]
+                    and abs(precursor_mz[j] - precursor_mz[i]) >= q1_min_separation
+                )
+                if (
+                    valid[j]
+                    and rank[j] > r
+                    and not separated
+                    and abs(rt[i] - rt[j]) < rt_tol_seconds
+                ):
                     n_shared = 0
                     for a in range(frag_start_idx[i], frag_stop_idx[i]):
                         for b in range(frag_start_idx[j], frag_stop_idx[j]):
@@ -88,8 +105,17 @@ def compete_for_fragments_by_q1_distance(
     q1_distance: float,
     rt_tol_seconds: float,
     mass_tol_ppm: float,
+    q1_separation_llr: float | None = None,
+    q1_min_separation: float = 0.0,
 ) -> pd.DataFrame:
     """Remove PSMs that share fragments with a better PSM close in precursor m/z and retention time.
+
+    With `q1_separation_llr` and the column `Q1_POSITION_LLR` in `psm_df` (the log likelihood of a PSM's Q1 profile at
+    its own precursor m/z minus that at the best position, in nats, at most 0), a worse PSM keeps its fragments if
+    that value is above `-q1_separation_llr` and its precursor is at least `q1_min_separation` Th from the better
+    one: its fragment signal is where its own precursor is transmitted, so it is a second, co-eluting precursor and
+    not a second reading of the better one's ions. A PSM that sits on a neighbour's ions has many ions at the wrong
+    Q1 position and a strongly negative value.
 
     Parameters
     ----------
@@ -128,6 +154,12 @@ def compete_for_fragments_by_q1_distance(
             psm_df["proba"].to_numpy()[by_mz],
         )
     ).astype(np.int64)
+    if q1_separation_llr is not None and Q1_POSITION_LLR in psm_df.columns:
+        q1_resolved = (
+            psm_df[Q1_POSITION_LLR].to_numpy(dtype=np.float64) > -q1_separation_llr
+        )[by_mz]
+    else:
+        q1_resolved = np.zeros(len(by_mz), dtype=np.bool_)
     valid_by_mz = _sweep(
         best_first,
         psm_df[CalibCols.MZ_OBSERVED].to_numpy(dtype=np.float64)[by_mz],
@@ -139,6 +171,8 @@ def compete_for_fragments_by_q1_distance(
         rt_tol_seconds,
         mass_tol_ppm,
         MIN_SHARED_FRAGMENTS,
+        q1_resolved,
+        float(q1_min_separation),
     )
     valid = np.empty(len(by_mz), dtype=np.bool_)
     valid[by_mz] = valid_by_mz
@@ -208,6 +242,9 @@ class Q1DistanceCompetition:
     # what the last competition measured on the PSMs: "mass_sigma_ppm", the robust standard deviation of the fragment
     # mass errors of the confident targets (read by the scoring for search.mass_error_expected_units)
     measured: dict[str, float] = field(default_factory=dict, compare=False, repr=False)
+    # see `compete_for_fragments_by_q1_distance`; None = every worse PSM that shares fragments is removed
+    q1_separation_llr: float | None = None
+    q1_min_separation: float = 0.0
 
     def compete(
         self, psm_df: pd.DataFrame, frag_df: pd.DataFrame, dia_data: "DiaDataRust"
@@ -235,11 +272,26 @@ class Q1DistanceCompetition:
         self.measured["mass_sigma_ppm"] = (
             mass_tolerance / COMPETITION_MASS_TOLERANCE_FACTOR
         )
+        q1_rule = (
+            self.q1_separation_llr is not None and Q1_POSITION_LLR in psm_df.columns
+        )
         psm_df = compete_for_fragments_by_q1_distance(
-            psm_df, frag_df, self.q1_distance, rt_tolerance, mass_tolerance
+            psm_df,
+            frag_df,
+            self.q1_distance,
+            rt_tolerance,
+            mass_tolerance,
+            q1_separation_llr=self.q1_separation_llr,
+            q1_min_separation=self.q1_min_separation,
         )
         logger.info(
             f"fragment competition within {self.q1_distance:.2f} Th, {rt_tolerance:.2f} s and "
             f"{mass_tolerance:.1f} ppm: {len(psm_df):,} of {n_before:,} PSMs kept"
+            + (
+                f" (a PSM whose Q1 profile lies at its own precursor m/z, within {self.q1_separation_llr:g} nats "
+                f"of the best position, and at least {self.q1_min_separation:.2f} Th from the better PSM is kept)"
+                if q1_rule
+                else ""
+            )
         )
         return psm_df

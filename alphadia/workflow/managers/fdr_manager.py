@@ -63,6 +63,7 @@ class FDRManager(BaseManager):
         dia_data: "DiaDataRust | None" = None,
         random_state: int | None = None,
         fragment_competition_q1_distance: float | None = None,
+        fragment_competition_q1_step: float | None = None,
         **kwargs,
     ):
         """Contains, updates and applies classifiers for target-decoy competition-based false discovery rate (FDR) estimation.
@@ -101,6 +102,10 @@ class FDRManager(BaseManager):
             else Q1DistanceCompetition(
                 q1_distance=fragment_competition_q1_distance,
                 rt_tolerance=config["fdr"]["fragment_competition_rt_tolerance"],
+                q1_separation_llr=config.get("ztscan", {}).get(
+                    "fragment_competition_q1_separation_llr"
+                ),
+                q1_min_separation=fragment_competition_q1_step or 0.0,
             )
         )
         self._save_classifier_table = config.get("fdr", {}).get(

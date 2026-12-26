@@ -126,6 +126,9 @@ class PeptideCentricWorkflow(base.WorkflowBase, ABC):
             dia_data=self._fragment_competition_dia_data(),
             config=self.config,
             fragment_competition_q1_distance=self._fragment_competition_q1_distance,
+            fragment_competition_q1_step=getattr(
+                self, "_fragment_competition_q1_step", None
+            ),
             figure_path=self._figure_path,
             random_state=self._random_state_fdr_manager,
         )
