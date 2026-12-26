@@ -42,13 +42,18 @@ from alphadia.workflow.peptidecentric.utils import (
 
 
 def main_search_selection(
-    high_confidence_precursor_idx: np.ndarray, memory_saving: bool
+    high_confidence_precursor_idx: np.ndarray,
+    memory_saving: bool,
+    max_q_value: float | None = None,
 ) -> QValueSelection:
     """Keep the candidates of the main search down to a q-value of the selection score, see `CandidateSelection`.
 
     `high_confidence_precursor_idx` are the precursors that the calibration identified. `memory_saving` takes the
-    stricter q-value and the cap of `search.optimized_peak_group_score`.
+    stricter q-value and the cap of `search.optimized_peak_group_score`. `max_q_value`
+    (`search.candidate_selection_max_q_value`) replaces the q-value of either.
     """
+    if max_q_value is not None:
+        return QValueSelection(high_confidence_precursor_idx, float(max_q_value))
     if memory_saving:
         return QValueSelection(
             high_confidence_precursor_idx,
@@ -238,6 +243,7 @@ class RustPeptideCentricWorkflow(PeptideCentricWorkflow):
             q_value_selection=main_search_selection(
                 self.optimization_manager.high_confidence_precursor_idx,
                 self.config["search"]["optimized_peak_group_score"],
+                self.config["search"].get("candidate_selection_max_q_value"),
             )
         )
 

@@ -232,6 +232,11 @@ search:
   # write every scored candidate of the final round with its classifier inputs and q-value to feature_table.parquet
   # in the run's folder (diagnostics; hundreds of MB per run)
   save_feature_table: false
+  # the main search scores only the candidates down to this q-value of the selection score (in (0, 1]; fitted on the
+  # precursors the calibration identified). null = the built-in 0.95 (0.90 with optimized_peak_group_score). On
+  # sparse ZT Scan data (5 ng) the 0.95 cut removes 16% of the precursors the old code identifies before they are
+  # scored; a higher value scores more candidates at more memory and time.
+  candidate_selection_max_q_value: null
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")
