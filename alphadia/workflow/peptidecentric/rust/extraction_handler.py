@@ -120,6 +120,7 @@ class RustExtractionHandler(ExtractionHandler):
         quant_ranges: QuantRanges | None = None,
         *,
         score_smoothing: bool = False,
+        q1_transmission: tuple[float, float, list[float]] | None = None,
     ):
         """Initialize the handler.
 
@@ -130,6 +131,8 @@ class RustExtractionHandler(ExtractionHandler):
         """
         self._quant_ranges = quant_ranges or QuantRanges()
         self._score_smoothing = score_smoothing
+        # the transmission of the quadrupole measured on the raw file, for the Q1 profile inputs; None = assumed shape
+        self._q1_transmission = q1_transmission
         super().__init__(
             config,
             optimization_context,
@@ -230,6 +233,14 @@ class RustExtractionHandler(ExtractionHandler):
                 "feature_set": feature_set,
             }
         )
+        if self._q1_transmission is not None and _is_final(feature_set):
+            if hasattr(scoring_params, "has_q1_transmission"):
+                scoring_params.update({"q1_transmission": self._q1_transmission})
+            else:
+                self._reporter.log_string(
+                    "the backend takes no measured Q1 transmission: the Q1 profile inputs use its assumed shape",
+                    verbosity="warning",
+                )
         if self._score_smoothing:
             # the kernel is the elution peak width of this file from the calibration (seconds)
             fwhm_rt = float(self._optimization_context.fwhm_rt)

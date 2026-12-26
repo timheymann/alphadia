@@ -10,7 +10,7 @@ from alphadia_search_rs import DIAData as DiaDataRust
 from alphadia.constants.keys import ConfigKeys, SearchTolerance
 from alphadia.constants.settings import FIGURES_FOLDER_NAME
 from alphadia.raw_data import DiaData
-from alphadia.raw_data.ztscan import SciexZTScan
+from alphadia.raw_data.ztscan import SciexZTScan, transmission_table
 from alphadia.reporting import reporting
 from alphadia.workflow.config import Config
 from alphadia.workflow.managers.calibration_manager import CalibrationManager
@@ -82,6 +82,9 @@ class WorkflowBase(ABC):
         # Largest precursor m/z distance, in Th, at which two candidates compete for fragments. None = the candidates
         # of one isolation window compete. Set for raw data whose isolation windows overlap.
         self._fragment_competition_q1_distance: float | None = None
+        # Transmission of the quadrupole measured on the raw file, as (start, step, values) in Th around the window
+        # centre, for the Q1 profile inputs of the scoring (search.q1_features). None = the backend's assumed shape.
+        self._q1_transmission: tuple[float, float, list[float]] | None = None
         # m/z window (+- ppm) of the fragment quantification, where it was derived from the peak width measured on
         # the raw file. None = derived from the MS2 tolerance of the search.
         self._quant_tolerance_ppm: float | None = None
@@ -198,6 +201,17 @@ class WorkflowBase(ABC):
         Both are measured when the run is read, see `alphadia.raw_data.ztscan`.
         """
         config_ztscan = self.config["ztscan"]
+        if self._q1_features and dia_data.q1_calibration is not None:
+            self._q1_transmission = transmission_table(dia_data.q1_calibration)
+            start, step, values = self._q1_transmission
+            above_half = step * sum(value >= 0.5 for value in values)  # noqa: PLR2004
+            above_tenth = step * sum(value >= 0.1 for value in values)  # noqa: PLR2004
+            self.reporter.log_string(
+                f"ZT Scan: Q1 profile inputs use the transmission measured on this run: {len(values)} values from "
+                f"{start:+.2f} Th in steps of {step:g} Th around the window centre, {above_half:.2f} Th above half "
+                f"and {above_tenth:.2f} Th above a tenth of the maximum",
+                verbosity="progress",
+            )
         quant_factor = config_ztscan["quant_tolerance_fwhm_factor"]
         self._quant_tolerance_ppm = quant_factor * dia_data.tof_peak_fwhm_ppm
         self.reporter.log_string(

@@ -177,6 +177,7 @@ class RustPeptideCentricWorkflow(PeptideCentricWorkflow):
                 rt_fwhm_factor=self._quant_rt_fwhm_factor,
             ),
             score_smoothing=self._score_smoothing,
+            q1_transmission=getattr(self, "_q1_transmission", None),
         )
 
     def _create_requantification_extraction_handler(

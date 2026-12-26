@@ -211,6 +211,30 @@ def _pooled_profile(
     return x, np.clip(y - np.median(y[np.abs(x) >= baseline_from]), 0, None)
 
 
+def transmission_table(calibration: dict) -> tuple[float, float, list[float]]:
+    """The transmission profile measured by `calibrate_q1` as a table for the Q1 profile inputs of the scoring.
+
+    The pooled profile of the unfragmented precursor peaks (share of a peak's ions against Q1 position - m/z -
+    calibrated centre, in bins of `_PROFILE_BIN`, baseline removed) is put on the axis of the isolation windows: a
+    window is the half-maximum range of the profile, so the window centre of a step lies (left + right) / 2 below
+    the profile's own zero. The profile is smoothed over three bins and scaled to a maximum of 1.
+
+    Returns
+    -------
+    start, step, values
+        `values[i]` is the relative transmission of a precursor in a step whose window centre lies
+        `start + i * step` Th above the precursor m/z.
+    """
+    x = np.asarray(calibration["profile_x"], dtype=np.float64) - 0.5 * (
+        calibration["left"] + calibration["right"]
+    )
+    y = np.asarray(calibration["profile_y"], dtype=np.float64)
+    grid = np.arange(x.min(), x.max() + 0.5 * _PROFILE_BIN, _PROFILE_BIN)
+    values = np.convolve(np.interp(grid, x, y), np.ones(3) / 3, mode="same")
+    values = np.clip(values / values.max(), 0, None)
+    return float(grid[0]), float(_PROFILE_BIN), [float(v) for v in values]
+
+
 def block_length(step: float) -> int:
     """Number of consecutive Q1 steps in a block of the calibration for a run with this Q1 step."""
     offset_range = max(_MIN_RANGE_TH, _RANGE_STEPS * step)
