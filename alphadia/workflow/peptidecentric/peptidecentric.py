@@ -201,6 +201,7 @@ class PeptideCentricWorkflow(base.WorkflowBase, ABC):
                 if self._initial_fragment_mass_offset_ppm is not None
                 else None
             ),
+            fragment_mz_initial_offset_ppm=self._initial_fragment_mass_offset_ppm,
         )
 
     def _save_managers(self):

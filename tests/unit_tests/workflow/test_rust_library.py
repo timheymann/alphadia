@@ -12,7 +12,10 @@ from alphadia_search_rs import SpecLibFlat as SpecLibFlatRust
 from alphadia.calibration.estimator import CalibrationEstimator
 from alphadia.constants.keys import CalibCols
 from alphadia.workflow.peptidecentric.library_init import init_spectral_library
-from alphadia.workflow.peptidecentric.rust.library import RustSpectralLibrary
+from alphadia.workflow.peptidecentric.rust.library import (
+    RustSpectralLibrary,
+    _constant_offset_estimator,
+)
 
 needs_ms1_library = pytest.mark.skipif(
     not hasattr(SpecLibFlatRust, "has_isotopes"),
@@ -365,3 +368,17 @@ def test_calibrated_mobility_is_the_python_calibration_of_the_library_mobility()
         expected_df[CalibCols.MOBILITY_CALIBRATED],
         rtol=1e-5,
     )
+
+
+def test_constant_offset_estimator_shifts_every_mz_by_the_offset():
+    """Test that the estimator of a measured mass offset shifts fragment m/z by that offset in ppm, at any m/z."""
+    # Given: a fragment mass scale that is off by -43.8 ppm
+    estimator = _constant_offset_estimator(-43.8)
+    mz = np.array([120.0, 500.0, 1500.0, 2500.0], dtype=np.float32)
+
+    # When: fragment m/z are shifted
+    shifted = np.asarray(estimator.predict(mz), dtype=np.float64)
+
+    # Then: every m/z moves by -43.8 ppm, and no offset gives no estimator
+    np.testing.assert_allclose((shifted / mz - 1) * 1e6, -43.8, atol=0.5)
+    assert _constant_offset_estimator(None) is None

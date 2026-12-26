@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from alphabase.io.hdf import HDF_File
 from alphabase.spectral_library.flat import SpecLibFlat
+from alphadia_search_rs import CalibrationEstimator as CalibrationEstimatorRust
 from alphadia_search_rs import DIAData as DiaDataRust
 from alphadia_search_rs import SpecLibFlat as SpecLibFlatRust
 from alphadia_search_rs import TimsDIAData
@@ -17,6 +18,7 @@ from alphadia.workflow.managers.calibration_manager import (
     CalibrationGroups,
     CalibrationManager,
 )
+from alphadia.workflow.managers.calibration_manager import PPM_TRANSFORM
 from alphadia.workflow.peptidecentric.column_name_handler import ColumnNameHandler
 
 logger = logging.getLogger()
@@ -258,10 +260,21 @@ class RustSpectralLibrary:
                 CalibrationGroups.PRECURSOR,
                 CalibrationEstimators.MZ,
             ),
-            fragment_mz=estimator_if(
-                column_name_handler.get_fragment_mz_column() == CalibCols.MZ_CALIBRATED,
-                CalibrationGroups.FRAGMENT,
-                CalibrationEstimators.MZ,
+            fragment_mz=(
+                estimator_if(
+                    column_name_handler.get_fragment_mz_column()
+                    == CalibCols.MZ_CALIBRATED,
+                    CalibrationGroups.FRAGMENT,
+                    CalibrationEstimators.MZ,
+                )
+                # until the fragment m/z calibration is fitted, a run whose mass scale was measured to be off is
+                # searched at the shifted fragment m/z (the Rust library does not read `CalibCols.MZ_INITIAL`)
+                or _constant_offset_estimator(
+                    column_name_handler.fragment_mz_initial_offset_ppm
+                    if column_name_handler.get_fragment_mz_column()
+                    != CalibCols.MZ_CALIBRATED
+                    else None
+                )
             ),
             mobility=estimator_if(
                 column_name_handler.get_mobility_column()
@@ -356,6 +369,28 @@ class RustSpectralLibrary:
         logger.info(f"Number of elution groups: {elution_group_idx.nunique():,}")
         logger.info(f"Number of fragments: {self.num_fragments:,}")
         logger.info("=======================================")
+
+
+# m/z range and number of points of the line `_constant_offset_estimator` is fitted on
+OFFSET_ESTIMATOR_MZ_RANGE = (50.0, 4000.0)
+OFFSET_ESTIMATOR_POINTS = 400
+
+
+def _constant_offset_estimator(offset_ppm: float | None):
+    """Return a Rust calibration estimator that shifts every m/z by `offset_ppm`, None without an offset.
+
+    The Rust library calibrates its fragment m/z only through an estimator. A run whose mass scale was measured to be
+    off before the search (`ztscan.initial_mass_offset_min_ppm`) has no fitted calibration in its first rounds, so its
+    offset is handed over as an estimator fitted on an exact line with that deviation in ppm.
+    """
+    if not isinstance(offset_ppm, float | int):
+        return None
+    mz = np.linspace(*OFFSET_ESTIMATOR_MZ_RANGE, OFFSET_ESTIMATOR_POINTS)
+    estimator = CalibrationEstimatorRust(1, PPM_TRANSFORM)
+    estimator.fit(
+        mz.astype(np.float32), (mz * (1 + offset_ppm * 1e-6)).astype(np.float32)
+    )
+    return estimator
 
 
 def _annotations(precursor_df: pd.DataFrame) -> pd.DataFrame:

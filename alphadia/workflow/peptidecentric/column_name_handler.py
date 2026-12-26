@@ -21,6 +21,7 @@ class ColumnNameHandler:
         dia_data_has_ms1: bool,
         dia_data_has_mobility: bool,
         fragment_mz_initial_column: str | None = None,
+        fragment_mz_initial_offset_ppm: float | None = None,
     ) -> None:
         """Initializes the ColumnNameHandler.
 
@@ -29,7 +30,15 @@ class ColumnNameHandler:
         fragment_mz_initial_column
             Column of the fragment m/z the search starts at, as long as the fragment m/z calibration is not fitted.
             None = the library m/z. Set when the mass scale of the run was measured to be off before the search.
+        fragment_mz_initial_offset_ppm
+            The offset of that column from the library m/z in ppm. The Rust library holds its own fragment m/z and
+            shifts them by this offset, see `RustSpectralLibrary.calibrated`.
         """
+        self.fragment_mz_initial_offset_ppm = (
+            fragment_mz_initial_offset_ppm
+            if fragment_mz_initial_column is not None
+            else None
+        )
         self._estimator_groups = calibration_manager.estimator_groups
         self._dia_data_has_ms1 = dia_data_has_ms1
         self._dia_data_has_mobility = dia_data_has_mobility
