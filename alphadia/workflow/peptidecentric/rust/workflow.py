@@ -1,5 +1,6 @@
 """Peptide-centric workflow on the Rust (alphadia-search-rs) extraction backend."""
 
+import os
 import time
 
 import numpy as np
@@ -251,6 +252,18 @@ class RustPeptideCentricWorkflow(PeptideCentricWorkflow):
             candidates,
             final_round=True,
         )
+
+        if self.config["search"].get("save_feature_table", False) is True:
+            # every scored candidate (targets and decoys) with its classifier inputs and, where it passed, its q-value
+            path = os.path.join(self.path, "feature_table.parquet")
+            passed = precursor_fdr_df[["precursor_idx", "rank", "qval"]]
+            precursor_w_features_df.merge(
+                passed, on=["precursor_idx", "rank"], how="left"
+            ).to_parquet(path, index=False)
+            self.reporter.log_string(
+                f"search.save_feature_table: {len(precursor_w_features_df):,} scored candidates written to {path}",
+                verbosity="progress",
+            )
 
         self._identified_candidates = candidates_of(candidates, precursor_fdr_df)
         precursor_df, fragments_df = extraction_handler.quantify_candidates(
