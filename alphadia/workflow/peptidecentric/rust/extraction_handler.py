@@ -263,6 +263,43 @@ class RustExtractionHandler(ExtractionHandler):
                     f"m/z (half the Q1 transmission width of this file) instead of within one Q1 step",
                     verbosity="progress",
                 )
+        if self._config["search"].get("apex_pooling", False) and _is_final(feature_set):
+            # peaks several cycles wide: the apex-coincidence inputs count a fragment seen anywhere within half the
+            # elution width of the apex, against flank windows of the same length
+            fwhm_rt = float(self._optimization_context.fwhm_rt)
+            if hasattr(scoring_params, "apex_pool_fwhm_rt") and np.isfinite(fwhm_rt) and fwhm_rt > 0:  # fmt: skip
+                scoring_params.update({"apex_pool_fwhm_rt": fwhm_rt})
+                self._reporter.log_string(
+                    f"apex-coincidence inputs pooled over the cycles within half the elution FWHM ({fwhm_rt:.2f} s) "
+                    f"of the apex",
+                    verbosity="progress",
+                )
+        if self._config["search"].get("mass_error_expected_units", False) and _is_final(
+            feature_set
+        ):
+            # profile data in ions: the mass error of a fragment in units of what its ions allow. Peak sigma from the
+            # TOF peak width of this file, floor = the fragment mass error measured on the confident targets of the
+            # last calibration round (an upper limit of the floor: it still holds the ion-count part)
+            competition = getattr(self._fdr_manager, "_q1_distance_competition", None)
+            floor = getattr(competition, "measured", {}).get("mass_sigma_ppm")
+            tolerance_ppm = self._quant_ranges.tolerance_ppm
+            if floor and tolerance_ppm and hasattr(scoring_params, "mass_error_sigma_ppm"):  # fmt: skip
+                factor = self._config["ztscan"]["quant_tolerance_fwhm_factor"]
+                peak_sigma = tolerance_ppm / factor / 2.3548
+                scoring_params.update(
+                    {"mass_error_sigma_ppm": [float(floor), float(peak_sigma), 500.0]}
+                )
+                self._reporter.log_string(
+                    f"hyperscore_inverse_mass_error with mass errors in expected units: floor {floor:.2f} ppm, TOF "
+                    f"peak sigma {peak_sigma:.2f} ppm at m/z 500, divided by the square root of the fragment's ions",
+                    verbosity="progress",
+                )
+            else:
+                self._reporter.log_string(
+                    "search.mass_error_expected_units: no measured fragment mass error, TOF peak width or backend "
+                    "support; mass errors stay in ppm",
+                    verbosity="warning",
+                )
         if self._config["search"].get("context_window_fwhm", False) and _is_final(
             feature_set
         ):

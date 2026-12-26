@@ -254,6 +254,15 @@ search:
   # the transmission width measured on the file. Needs search.q1_features (the measured transmission) and a backend
   # with ScoringParameters.window_comparison_mz_radius. Test option.
   window_comparison_q1: false
+  # peaks several cycles wide: the apex-coincidence inputs count a fragment with signal in any cycle within half the
+  # elution FWHM of the apex (upstream: the apex cycle alone, written for peaks one cycle wide), against flank
+  # windows of the same length. Needs a backend with ScoringParameters.apex_pool_fwhm_rt. Test option.
+  apex_pooling: false
+  # profile data in ions (ZT Scan): hyperscore_inverse_mass_error weights a fragment by 1 / (mass error + 0.1), in
+  # ppm upstream. true: the error in units of the error expected for the fragment's ions,
+  # sqrt(floor^2 + (TOF peak sigma)^2 / ions), both measured on the file. Needs a backend with
+  # ScoringParameters.mass_error_sigma_ppm. Test option.
+  mass_error_expected_units: false
   # number of peak group candidates to identify during recalibration
   target_num_candidates: 3
   # filter to apply to the channels. If set to "", all channels will be used. Comma-separated channel numbers (e.g. "0,4,8")

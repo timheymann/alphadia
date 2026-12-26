@@ -7,7 +7,7 @@ therefore all candidates within a precursor m/z distance, whatever window they w
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 import numba
@@ -205,6 +205,9 @@ class Q1DistanceCompetition:
 
     q1_distance: float
     rt_tolerance: float | Literal["fwhm"] = "fwhm"
+    # what the last competition measured on the PSMs: "mass_sigma_ppm", the robust standard deviation of the fragment
+    # mass errors of the confident targets (read by the scoring for search.mass_error_expected_units)
+    measured: dict[str, float] = field(default_factory=dict, compare=False, repr=False)
 
     def compete(
         self, psm_df: pd.DataFrame, frag_df: pd.DataFrame, dia_data: "DiaDataRust"
@@ -229,6 +232,9 @@ class Q1DistanceCompetition:
                 f"tolerances): {len(psm_df):,} of {n_before:,} PSMs kept"
             )
             return psm_df
+        self.measured["mass_sigma_ppm"] = (
+            mass_tolerance / COMPETITION_MASS_TOLERANCE_FACTOR
+        )
         psm_df = compete_for_fragments_by_q1_distance(
             psm_df, frag_df, self.q1_distance, rt_tolerance, mass_tolerance
         )
