@@ -227,8 +227,8 @@ search:
   # the precursor) against the transmission of a precursor at the candidate's m/z (q1fit_*), against the consensus of
   # the fragments (q1con_*) and as footprint against flanks (q1box_*); 13 summaries (FeatureSet.FullQ1 /
   # FullPerFragmentQ1 of the backend; ignored with a warning if the backend does not have it). Costs about three
-  # more XIC extractions per candidate.
-  q1_features: false
+  # more XIC extractions per candidate. null = off, except for ZT Scan data, which takes ztscan.q1_features.
+  q1_features: null
   # write every scored candidate of the final round with its classifier inputs and q-value to feature_table.parquet
   # in the run's folder (diagnostics; hundreds of MB per run)
   save_feature_table: false
@@ -236,7 +236,8 @@ search:
   # precursors the calibration identified). null = the built-in 0.95 (0.90 with optimized_peak_group_score); 1.0 scores
   # every candidate. On sparse ZT Scan data the cut costs identifications: 5 ng HEK, four runs, 0.95 -> 1.0 gave
   # 47,410 -> 54,201 precursors and 3,994 -> 4,180 protein groups at 1% (paired entrapment held at 0.25 and 250 ng),
-  # for a first pass of 8.8 min / 60 GB instead of 3.2 min / 29 GB. No effect at 250 ng.
+  # for a first pass of 8.8 min / 60 GB instead of 3.2 min / 29 GB. No effect at 250 ng. ZT Scan data takes
+  # ztscan.candidate_selection_max_q_value where this is null.
   candidate_selection_max_q_value: null
   # profile data (ZT Scan): the mass-accuracy inputs of the final classifier read each fragment over the cycles
   # within half the elution FWHM of the apex (intensity-weighted m/z of all of them) instead of the apex scan alone,
@@ -296,6 +297,11 @@ search:
 
 # Sciex ZT Scan (scanning quadrupole DIA), read from the de-summed HDF written by alpharaw.sciex_ztscan
 ztscan:
+  # defaults of search.q1_features and search.candidate_selection_max_q_value for ZT Scan data, used where the search
+  # section leaves them at null. Validated 2026-12-26 on 5 ng, 0.25 ng, 250 ng, mixed species, single cells and
+  # blanks: Q1 profile inputs on and every candidate scored.
+  q1_features: true
+  candidate_selection_max_q_value: 1.0
   # the isolation window of a Q1 step: "auto" = calibrated on the run (transmission centre against m/z by LOESS from the
   # unfragmented precursor peaks in MS2, window = the half-maximum range of the transmission profile, i.e. 1 FWHM), or
   # "lower,upper" (a string, e.g. "0.1,3.2"): offsets in Th added to the step's Q1 position. The file itself labels a step with its 0.6 Th

@@ -115,6 +115,12 @@ class WorkflowBase(ABC):
         self._q1_features: bool = (
             config.get("search", {}).get("q1_features", False) is True
         )
+        # q-value of the selection score down to which the main search scores candidates
+        # (search.candidate_selection_max_q_value; for ZT Scan data ztscan.candidate_selection_max_q_value). None = the
+        # built-in cut.
+        self._candidate_selection_max_q_value: float | None = config.get(
+            "search", {}
+        ).get("candidate_selection_max_q_value")
         self._spectral_library: SpecLibFlat | None = None
         self._calibration_manager: CalibrationManager | None = None
         self._optimization_manager: OptimizationManager | None = None
@@ -157,6 +163,19 @@ class WorkflowBase(ABC):
         )
 
         if isinstance(self._dia_data, SciexZTScan):
+            # ZT Scan defaults of the two search settings, where the search section leaves them open (null)
+            config_search, config_ztscan = self.config["search"], self.config["ztscan"]
+            if config_search.get("q1_features") is None:
+                self._q1_features = config_ztscan.get("q1_features", False) is True
+            if self._candidate_selection_max_q_value is None:
+                self._candidate_selection_max_q_value = config_ztscan.get(
+                    "candidate_selection_max_q_value"
+                )
+            self.reporter.log_string(
+                f"ZT Scan: Q1 profile classifier inputs {'on' if self._q1_features else 'off'}, candidates scored "
+                f"down to a selection q-value of {self._candidate_selection_max_q_value or 'the built-in cut'}",
+                verbosity="progress",
+            )
             self._apply_ztscan_measurements(self._dia_data)
             if self.config["ztscan"]["ms1_features"]:
                 # The option read the survey spectra beside the search (alphadia/raw_data/ztscan_ms1.py). The backend

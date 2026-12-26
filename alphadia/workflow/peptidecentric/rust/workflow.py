@@ -243,7 +243,11 @@ class RustPeptideCentricWorkflow(PeptideCentricWorkflow):
             q_value_selection=main_search_selection(
                 self.optimization_manager.high_confidence_precursor_idx,
                 self.config["search"]["optimized_peak_group_score"],
-                self.config["search"].get("candidate_selection_max_q_value"),
+                getattr(
+                    self,
+                    "_candidate_selection_max_q_value",
+                    self.config["search"].get("candidate_selection_max_q_value"),
+                ),
             )
         )
 
