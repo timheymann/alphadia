@@ -520,12 +520,30 @@ class RustExtractionHandler(ExtractionHandler):
             )
             return fragments_df
 
+        excluded_columns: tuple[str, ...] = ()
+        if final_round:
+            prefixes = tuple(
+                self._config["fdr"].get("excluded_classifier_features", None) or ()
+            )
+            by_option = tuple(
+                column
+                for column in features_df.columns
+                if prefixes and column.startswith(prefixes)
+            )
+            if by_option:
+                self._reporter.log_string(
+                    f"fdr.excluded_classifier_features: the classifier does not read {len(by_option)} scored columns "
+                    f"({', '.join(prefixes)})",
+                    verbosity="progress",
+                )
+            excluded_columns = FINAL_ROUND_EXCLUDED_FEATURES + by_option
+
         precursor_fdr_df = self._fdr_manager.cross_fit_predict(
             features_df,
             n_folds=CROSS_FIT_FOLDS if final_round else CALIBRATION_CROSS_FIT_FOLDS,
             competitive=self._config["fdr"]["competitive_scoring"],
             fragment_provider=fragments_of,
-            excluded_columns=FINAL_ROUND_EXCLUDED_FEATURES if final_round else (),
+            excluded_columns=excluded_columns,
             train_on_best_candidate=final_round,
         )
         return precursor_fdr_df[

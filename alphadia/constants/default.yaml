@@ -438,6 +438,10 @@ fdr:
   # === advanced settings ===
   # whether to enable competitive scoring during FDR control
   competitive_scoring: true
+  # scored columns that the classifier of the final round does not read: every column whose name starts with one of
+  # these prefixes. For testing which inputs carry a gain without another backend build, e.g. [fragment_] leaves out
+  # every per-fragment column of search.per_fragment_features / search.q1_features and keeps their summed values.
+  excluded_classifier_features: []
   # whether to keep decoy PSMs in the final output
   keep_decoys: false
   # whether to keep decoy PSMs in the MBR library
