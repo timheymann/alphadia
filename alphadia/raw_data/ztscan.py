@@ -852,6 +852,7 @@ class SciexZTScan(AlphaRaw):
         q1_window: str | list[float] = "auto",
         q1_calibration_from: str | None = None,
         tof_resolution: list[float] | None = None,
+        preprocess: bool = True,
     ):
         """Load and calibrate a de-summed ZT Scan run.
 
@@ -871,8 +872,11 @@ class SciexZTScan(AlphaRaw):
             [resolving power (m / FWHM), m/z it is specified at] of the instrument, the manufacturer's spec. Taken as
             the TOF peak width when the run has too few isolated TOF peaks to measure its own (a near-empty blank),
             see `fwhm_ppm_from_resolution`. None = such a run is an error.
+        preprocess
+            Whether the run is pre-processed for the Python backend, see `AlphaRaw`. The Rust backend reads the run
+            as it is and detects the DIA cycle itself.
         """
-        super().__init__(centroided=False)
+        super().__init__(centroided=False, preprocess=preprocess)
         self.q1_calibration: dict | None = None
         self.q1_step: float | None = None
         self.tof_peak_fwhm_ppm: float | None = None
